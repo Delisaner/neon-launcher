@@ -1,0 +1,40 @@
+name: Build launcher
+on: workflow_dispatch
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows }
+          - { os: ubuntu-22.04, name: linux }
+          - { os: macos-latest, name: mac-apple-silicon }
+          - { os: macos-15-intel, name: mac-intel }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pyinstaller minecraft-launcher-lib requests customtkinter tkinterdnd2 pillow
+      - name: Build
+        shell: bash
+        run: |
+          mode=--onefile
+          if [ "$RUNNER_OS" = "macOS" ]; then mode=--onedir; fi
+          pyinstaller $mode --windowed --name NeonLauncher \
+            --collect-all customtkinter --collect-all tkinterdnd2 \
+            --collect-all minecraft_launcher_lib \
+            --hidden-import PIL._tkinter_finder launcher.py
+          mkdir out
+          case "$RUNNER_OS" in
+            Windows) cp dist/NeonLauncher.exe out/NeonLauncher-windows.exe ;;
+            Linux) tar -czf out/NeonLauncher-linux.tar.gz -C dist NeonLauncher ;;
+            macOS) hdiutil create -volname NeonLauncher -srcfolder dist/NeonLauncher.app \
+                     -ov -format UDZO out/NeonLauncher-${{ matrix.name }}.dmg ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NeonLauncher-${{ matrix.name }}
+          path: out/*
