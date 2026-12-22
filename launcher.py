@@ -1,7 +1,7 @@
 """Лаунчер Minecraft с автообновлением сборки из GitHub.
 pip install -U minecraft-launcher-lib requests customtkinter tkinterdnd2 pillow
 """
-import base64, ctypes, hashlib, io, json, os, re, shutil, subprocess, sys, threading, uuid, webbrowser, zipfile
+import base64, ctypes, hashlib, io, json, os, re, shutil, ssl, subprocess, sys, threading, time, uuid, webbrowser, zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import filedialog, font as tkfont
@@ -2653,7 +2653,7 @@ LOGO = Image.open(io.BytesIO(base64.b64decode(
     "BKr6hrPqjD+aBo7qreA8H6Wyz2DJW02Qq19pEK6IiP8HbK6P/1qIyngAAAAASUVORK5CYII="
 )))
 
-LAUNCHER_VERSION = 2   # увеличивайте при каждом выпуске нового launcher.py
+LAUNCHER_VERSION = 3   # увеличивайте при каждом выпуске нового launcher.py
 # впишите свои ссылки; кнопки с пустой ссылкой не показываются
 LINKS = {"Discord": "", "Правила": "", "Карта сервера": ""}
 # необязательные клиентские моды: slug на Modrinth -> название
@@ -2666,6 +2666,22 @@ OPTIONAL_MODS = {
 }
 GAME_LOG = GAME / "game.log"
 OPTIONAL_FILE = GAME / "optional.json"
+
+
+NETWORK_ERRORS = (requests.RequestException, ssl.SSLError, ConnectionError, TimeoutError)
+
+
+def retry_network(action, log=None, attempts=3, delay=1.5):
+    """Retry a network operation on transient connection/TLS errors."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return action()
+        except NETWORK_ERRORS as e:
+            if attempt == attempts or isinstance(e, requests.HTTPError):
+                raise
+            if log:
+                log(f"Связь прервалась, повторяю попытку {attempt + 1}/{attempts}...")
+            time.sleep(delay * attempt)
 
 
 def total_ram_gb():
@@ -2738,9 +2754,9 @@ def apply_optional(enabled, log):
             continue
         seen.add(project)
         log(f"Проверяю мод {project}...")
-        r = requests.get(f"https://api.modrinth.com/v2/project/{project}/version",
+        r = retry_network(lambda: requests.get(f"https://api.modrinth.com/v2/project/{project}/version",
                          params={"game_versions": json.dumps([MC_VERSION]), "loaders": json.dumps([LOADER])},
-                         headers=MODRINTH_HEADERS, timeout=20)
+                         headers=MODRINTH_HEADERS, timeout=20), log)
         r.raise_for_status()
         if not r.json():
             log(f"Нет версии {project} для {MC_VERSION}")
@@ -2752,7 +2768,7 @@ def apply_optional(enabled, log):
             continue
         target = mods / name
         if not target.exists():
-            data = requests.get(file["url"], headers=MODRINTH_HEADERS, timeout=120)
+            data = retry_network(lambda: requests.get(file["url"], headers=MODRINTH_HEADERS, timeout=120), log)
             data.raise_for_status()
             target.write_bytes(data.content)
         if jar_mod_ids(target) & pack_ids:   # этот мод уже есть в сборке
@@ -3101,14 +3117,30 @@ def list_resourcepacks():
     return sorted(items, key=lambda x: x[0].lower())
 
 
+def ensure_java(version, log):
+    """Install the Java runtime needed by this version if it is missing."""
+    runtime = mll.runtime.get_version_runtime_information(version, str(GAME))
+    if runtime is None:
+        return
+    if mll.runtime.get_executable_path(runtime["name"], str(GAME)) is not None:
+        return
+    log(f"Устанавливаю Java {runtime['javaMajorVersion']}...")
+    mll.runtime.install_jvm_runtime(runtime["name"], str(GAME), callback={"setStatus": log})
+    if mll.runtime.get_executable_path(runtime["name"], str(GAME)) is None:
+        raise RuntimeError("не удалось установить Java, попробуйте перезапустить лаунчер")
+
+
 def install_game(log):
     log("Устанавливаю Minecraft (первый раз это долго)...")
     callback = {"setStatus": log}
     if LOADER is None:
         mll.install.install_minecraft_version(MC_VERSION, str(GAME), callback=callback)
-        return MC_VERSION
-    loader = mll.mod_loader.get_mod_loader(LOADER)
-    return loader.install(MC_VERSION, str(GAME), loader_version=LOADER_VERSION, callback=callback)
+        version = MC_VERSION
+    else:
+        loader = mll.mod_loader.get_mod_loader(LOADER)
+        version = loader.install(MC_VERSION, str(GAME), loader_version=LOADER_VERSION, callback=callback)
+    ensure_java(version, log)
+    return version
 
 
 if TkinterDnD is not None:
@@ -3434,40 +3466,46 @@ class LauncherApp(_AppBase):
         """Download url into resourcepacks, verify it is a zip, return final filename."""
         folder = GAME / sub
         folder.mkdir(parents=True, exist_ok=True)
-        part = None
-        try:
-            with requests.get(url, stream=True, timeout=60,
-                              headers={"User-Agent": "Mozilla/5.0 (NeonIndustriesLauncher)"}) as r:
-                r.raise_for_status()
-                name = clean_pack_filename(filename) if filename else safe_pack_name(url, r)
-                target = folder / name
-                if not target.resolve().is_relative_to(folder.resolve()):
-                    raise RuntimeError("Недопустимое имя файла")
-                part = target.with_name(target.name + ".part")
-                total = int(r.headers.get("Content-Length") or 0)
-                done = 0
-                last_pct = -1
-                with part.open("wb") as f:
-                    for chunk in r.iter_content(256 * 1024):
-                        if not chunk:
-                            continue
-                        f.write(chunk)
-                        done += len(chunk)
-                        if total:
-                            pct = done * 100 // total
-                            if pct != last_pct:
-                                last_pct = pct
-                                log(f"Скачиваю {name}: {pct}%")
-                        else:
-                            log(f"Скачиваю {name}: {done // 1024} КБ")
-            if not zipfile.is_zipfile(part):
-                raise RuntimeError("Файл не является zip-архивом")
-            part.replace(target)
+        for attempt in range(1, 4):
             part = None
-            return name
-        finally:
-            if part is not None:
-                part.unlink(missing_ok=True)
+            try:
+                with requests.get(url, stream=True, timeout=60,
+                                  headers={"User-Agent": "Mozilla/5.0 (NeonIndustriesLauncher)"}) as r:
+                    r.raise_for_status()
+                    name = clean_pack_filename(filename) if filename else safe_pack_name(url, r)
+                    target = folder / name
+                    if not target.resolve().is_relative_to(folder.resolve()):
+                        raise RuntimeError("Недопустимое имя файла")
+                    part = target.with_name(target.name + ".part")
+                    total = int(r.headers.get("Content-Length") or 0)
+                    done = 0
+                    last_pct = -1
+                    with part.open("wb") as f:
+                        for chunk in r.iter_content(256 * 1024):
+                            if not chunk:
+                                continue
+                            f.write(chunk)
+                            done += len(chunk)
+                            if total:
+                                pct = done * 100 // total
+                                if pct != last_pct:
+                                    last_pct = pct
+                                    log(f"Скачиваю {name}: {pct}%")
+                            else:
+                                log(f"Скачиваю {name}: {done // 1024} КБ")
+                if not zipfile.is_zipfile(part):
+                    raise RuntimeError("Файл не является zip-архивом")
+                part.replace(target)
+                part = None
+                return name
+            except NETWORK_ERRORS as e:
+                if attempt == 3 or isinstance(e, requests.HTTPError):
+                    raise
+                log(f"Связь прервалась, повторяю попытку {attempt + 1}/3...")
+                time.sleep(1.5 * attempt)
+            finally:
+                if part is not None:
+                    part.unlink(missing_ok=True)
 
     def _download_pack(self, url):
         try:
@@ -4013,7 +4051,7 @@ class LauncherApp(_AppBase):
                 shutil.rmtree(GAME / "mods_backup", ignore_errors=True)
                 (GAME / "mods").rename(GAME / "mods_backup")
             OPTIONAL_FILE.unlink(missing_ok=True)
-            sync_pack(self._log)
+            retry_network(lambda: sync_pack(self._log), self._log)
 
         def done(_result, error):
             self._log(f"Ошибка: {error}" if error else "Готов")
@@ -4107,17 +4145,17 @@ class LauncherApp(_AppBase):
         try:
             GAME.mkdir(parents=True, exist_ok=True)
             try:
-                sync_pack(self._log)
-            except requests.RequestException as e:
+                retry_network(lambda: sync_pack(self._log), self._log)
+            except NETWORK_ERRORS as e:
                 if not MANIFEST.exists():
                     raise
                 self._log(f"Обновить не удалось, запускаю старую версию: {e}")
             try:
                 apply_optional(settings_data["optional"], self._log)
-            except requests.RequestException as e:
+            except NETWORK_ERRORS as e:
                 self._log(f"Дополнительные моды не обновлены: {e}")
             options = offline_login(name)
-            version = install_game(self._log)
+            version = retry_network(lambda: install_game(self._log), self._log, attempts=4)
             options["gameDirectory"] = str(GAME)
             options["jvmArguments"] = [f"-Xmx{settings_data['ram']}G"]
             apply_game_options(settings_data)
@@ -4125,9 +4163,14 @@ class LauncherApp(_AppBase):
             self._log("Игра запущена")
             self.after(0, self.iconify)
             with GAME_LOG.open("w", encoding="utf-8") as out:
-                code = subprocess.run(command, cwd=GAME, stdout=out, stderr=subprocess.STDOUT).returncode
+                try:
+                    code = subprocess.run(command, cwd=GAME, stdout=out, stderr=subprocess.STDOUT).returncode
+                except FileNotFoundError:
+                    raise RuntimeError("Java не найдена, нажмите «Починить сборку» или перезапустите лаунчер")
             self.after(0, self.deiconify)
             self._log(f"Ошибка: {explain_crash(code)}" if code else "Готов")
+        except NETWORK_ERRORS as e:
+            self._log(f"Ошибка: соединение прервалось ({e}). Проверь интернет, VPN или антивирус и попробуй ещё раз")
         except Exception as e:
             self._log(f"Ошибка: {e}")
         finally:
