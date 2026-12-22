@@ -9,7 +9,7 @@ jobs:
         include:
           - { os: windows-latest, name: windows }
           - { os: ubuntu-22.04, name: linux }
-          - { os: macos-latest, name: mac-apple-silicon }
+          - { os: macos-15, name: mac-apple-silicon }
           - { os: macos-15-intel, name: mac-intel }
     runs-on: ${{ matrix.os }}
     steps:
@@ -22,15 +22,25 @@ jobs:
         shell: bash
         run: |
           mode=--onefile
-          if [ "$RUNNER_OS" = "macOS" ]; then mode=--onedir; fi
-          pyinstaller $mode --windowed --name NeonLauncher \
+          icon_args=()
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            mode=--onedir
+            icon_args=(--icon icon.icns)
+          fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            icon_args=(--icon icon.ico)
+          fi
+          pyinstaller $mode --windowed --name NeonLauncher "${icon_args[@]}" \
             --collect-all customtkinter --collect-all tkinterdnd2 \
             --collect-all minecraft_launcher_lib \
             --hidden-import PIL._tkinter_finder launcher.py
           mkdir out
           case "$RUNNER_OS" in
             Windows) cp dist/NeonLauncher.exe out/NeonLauncher-windows.exe ;;
-            Linux) tar -czf out/NeonLauncher-linux.tar.gz -C dist NeonLauncher ;;
+            Linux)
+              printf '[Desktop Entry]\nType=Application\nName=Neon Launcher\nComment=Neon Industries Minecraft launcher\nExec=NeonLauncher\nIcon=neon-launcher\nTerminal=false\nCategories=Game;\n' > dist/NeonLauncher.desktop
+              cp icon.png dist/neon-launcher.png
+              tar -czf out/NeonLauncher-linux.tar.gz -C dist NeonLauncher NeonLauncher.desktop neon-launcher.png ;;
             macOS) hdiutil create -volname NeonLauncher -srcfolder dist/NeonLauncher.app \
                      -ov -format UDZO out/NeonLauncher-${{ matrix.name }}.dmg ;;
           esac
