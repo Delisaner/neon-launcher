@@ -9,7 +9,6 @@ jobs:
         include:
           - { os: windows-latest, name: windows }
           - { os: ubuntu-22.04, name: linux }
-          - { os: macos-15, name: mac-apple-silicon }
           - { os: macos-15-intel, name: mac-intel }
     runs-on: ${{ matrix.os }}
     steps:
@@ -22,28 +21,50 @@ jobs:
         shell: bash
         run: |
           mode=--onefile
-          icon_args=()
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            mode=--onedir
-            icon_args=(--icon icon.icns)
-          fi
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            icon_args=(--icon icon.ico)
-          fi
-          pyinstaller $mode --windowed --name NeonLauncher "${icon_args[@]}" \
+          if [ "$RUNNER_OS" != "Linux" ]; then mode=--onedir; fi
+          pyinstaller $mode --noupx --windowed --name NeonLauncher \
             --collect-all customtkinter --collect-all tkinterdnd2 \
             --collect-all minecraft_launcher_lib \
             --hidden-import PIL._tkinter_finder launcher.py
           mkdir out
           case "$RUNNER_OS" in
-            Windows) cp dist/NeonLauncher.exe out/NeonLauncher-windows.exe ;;
-            Linux)
-              printf '[Desktop Entry]\nType=Application\nName=Neon Launcher\nComment=Neon Industries Minecraft launcher\nExec=NeonLauncher\nIcon=neon-launcher\nTerminal=false\nCategories=Game;\n' > dist/NeonLauncher.desktop
-              cp icon.png dist/neon-launcher.png
-              tar -czf out/NeonLauncher-linux.tar.gz -C dist NeonLauncher NeonLauncher.desktop neon-launcher.png ;;
+            Windows) ;;  # установщик собирается следующим шагом
+            Linux) tar -czf out/NeonLauncher-linux.tar.gz -C dist NeonLauncher ;;
             macOS) hdiutil create -volname NeonLauncher -srcfolder dist/NeonLauncher.app \
                      -ov -format UDZO out/NeonLauncher-${{ matrix.name }}.dmg ;;
           esac
+      - name: Windows installer
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          choco install innosetup --version=6.3.3 -y --allow-downgrade --no-progress
+          cat > installer.iss <<'EOF'
+          [Setup]
+          AppId=NeonLauncher
+          AppName=Neon Industries Launcher
+          AppVersion=1.0
+          DefaultDirName={localappdata}\Programs\NeonLauncher
+          PrivilegesRequired=lowest
+          DisableDirPage=no
+          DisableProgramGroupPage=yes
+          OutputDir=out
+          OutputBaseFilename=NeonLauncher-Setup
+          UninstallDisplayIcon={app}\NeonLauncher.exe
+          [Languages]
+          Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
+          [Tasks]
+          Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"
+          [Files]
+          Source: "dist\NeonLauncher\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
+          [Icons]
+          Name: "{autoprograms}\Neon Industries"; Filename: "{app}\NeonLauncher.exe"
+          Name: "{autodesktop}\Neon Industries"; Filename: "{app}\NeonLauncher.exe"; Tasks: desktopicon
+          [Run]
+          Filename: "{app}\NeonLauncher.exe"; Description: "Запустить лаунчер"; Flags: nowait postinstall skipifsilent
+          EOF
+          # метка UTF-8, чтобы русский текст в установщике читался правильно
+          sed -i '1s/^/\xEF\xBB\xBF/' installer.iss
+          "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" installer.iss
       - uses: actions/upload-artifact@v4
         with:
           name: NeonLauncher-${{ matrix.name }}

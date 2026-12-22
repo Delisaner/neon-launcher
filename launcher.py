@@ -17,6 +17,10 @@ try:
 except Exception:  # drag-and-drop is optional, the file picker still works
     DND_FILES, TkinterDnD = None, None
 
+# в собранной Linux-версии не передаём Java библиотеки, упакованные вместе с лаунчером
+if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
+    os.environ["LD_LIBRARY_PATH"] = os.environ.get("LD_LIBRARY_PATH_ORIG", "")
+
 # ===== НАСТРОЙКИ =====
 REPO = "w5263808-maker/neon-industries"
 MC_VERSION = "1.21.1"
@@ -34,7 +38,13 @@ SORTS = {"По популярности": "downloads", "По релевантн�
 MODRINTH_HEADERS = {"User-Agent": f"NeonIndustriesLauncher/1.0 (github.com/{REPO})"}
 # =====================
 
-GAME = Path.home() / ".mylauncher"
+DEFAULT_GAME = Path.home() / ".mylauncher"
+DIR_FILE = Path.home() / ".mylauncher_dir"   # здесь запоминается выбранная папка
+try:
+    GAME = Path(DIR_FILE.read_text("utf-8").strip() or DEFAULT_GAME)
+    GAME.mkdir(parents=True, exist_ok=True)
+except OSError:   # файла нет или диск с папкой недоступен
+    GAME = DEFAULT_GAME
 MANIFEST = GAME / "manifest.json"
 SETTINGS_FILE = GAME / "settings.json"
 LEGACY_NICK_FILE = GAME / "nick.txt"
@@ -3718,6 +3728,9 @@ class LauncherApp(_AppBase):
         self._button(tools, "Скопировать лог", self.copy_log).pack(side="left", padx=8)
         self.repair_button = self._button(tools, "Починить сборку", self.repair)
         self.repair_button.pack(side="left")
+        ctk.CTkLabel(page, text=f"Папка игры: {GAME}", text_color=MUTED, anchor="w",
+                     justify="left", wraplength=600).pack(fill="x", pady=(16, 6))
+        self._button(page, "Выбрать папку для скачивания", self.choose_folder).pack(anchor="w")
 
     # ---------- дополнительные разделы ----------
     def _button(self, parent, text, command):
@@ -3940,6 +3953,31 @@ class LauncherApp(_AppBase):
             if updated:
                 self._button(self.pages["play"], "Лаунчер обновлён. Перезапустить", restart).place(relx=1, y=0, anchor="ne")
         self._background(update_launcher, done)
+
+    def choose_folder(self):
+        if self.busy or self.pack_busy or self.shader_busy:
+            return
+        chosen = filedialog.askdirectory(title="Где хранить игру", mustexist=True)
+        if not chosen:
+            return
+        new = Path(chosen)
+        # в непустой папке заводим отдельную, чтобы не смешивать файлы игры с чужими
+        if new != GAME and any(new.iterdir()) and not (new / "manifest.json").exists():
+            new = new / "NeonIndustries"
+        if new == GAME:
+            return
+        try:
+            new.mkdir(parents=True, exist_ok=True)
+            save_settings(self.settings_data)
+            if not (new / "settings.json").exists():
+                shutil.copy2(SETTINGS_FILE, new / "settings.json")
+            DIR_FILE.write_text(str(new), "utf-8")
+        except OSError as e:
+            self.save_label.configure(text=f"Не удалось выбрать папку: {e}")
+            return
+        command = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, str(Path(__file__).resolve())]
+        subprocess.Popen(command, env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"})
+        self.destroy()
 
     def open_folder(self):
         GAME.mkdir(parents=True, exist_ok=True)
