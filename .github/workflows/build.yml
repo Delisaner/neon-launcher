@@ -22,7 +22,11 @@ jobs:
         run: |
           mode=--onefile
           if [ "$RUNNER_OS" != "Linux" ]; then mode=--onedir; fi
+          icon_args=()
+          if [ "$RUNNER_OS" = "Windows" ]; then icon_args=(--icon icon.ico); fi
+          if [ "$RUNNER_OS" = "macOS" ]; then icon_args=(--icon icon.icns); fi
           pyinstaller $mode --noupx --windowed --name NeonLauncher \
+            "${icon_args[@]}" \
             --collect-all customtkinter --collect-all tkinterdnd2 \
             --collect-all minecraft_launcher_lib \
             --hidden-import PIL._tkinter_finder launcher.py
@@ -30,8 +34,13 @@ jobs:
           case "$RUNNER_OS" in
             Windows) ;;  # установщик собирается следующим шагом
             Linux) tar -czf out/NeonLauncher-linux.tar.gz -C dist NeonLauncher ;;
-            macOS) hdiutil create -volname NeonLauncher -srcfolder dist/NeonLauncher.app \
-                     -ov -format UDZO out/NeonLauncher-${{ matrix.name }}.dmg ;;
+            macOS)
+              rm -rf dmg-stage
+              mkdir dmg-stage
+              cp -R dist/NeonLauncher.app dmg-stage/
+              ln -s /Applications dmg-stage/Applications
+              hdiutil create -volname NeonLauncher -srcfolder dmg-stage \
+                -ov -format UDZO out/NeonLauncher-${{ matrix.name }}.dmg ;;
           esac
       - name: Windows installer
         if: runner.os == 'Windows'
@@ -49,16 +58,17 @@ jobs:
           DisableProgramGroupPage=yes
           OutputDir=out
           OutputBaseFilename=NeonLauncher-Setup
+          SetupIconFile=icon.ico
           UninstallDisplayIcon={app}\NeonLauncher.exe
           [Languages]
           Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
           [Tasks]
-          Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"
+          Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"; Flags: checkedonce
           [Files]
           Source: "dist\NeonLauncher\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
           [Icons]
-          Name: "{autoprograms}\Neon Industries"; Filename: "{app}\NeonLauncher.exe"
-          Name: "{autodesktop}\Neon Industries"; Filename: "{app}\NeonLauncher.exe"; Tasks: desktopicon
+          Name: "{autoprograms}\Neon Industries"; Filename: "{app}\NeonLauncher.exe"; IconFilename: "{app}\NeonLauncher.exe"
+          Name: "{autodesktop}\Neon Industries"; Filename: "{app}\NeonLauncher.exe"; IconFilename: "{app}\NeonLauncher.exe"; Tasks: desktopicon
           [Run]
           Filename: "{app}\NeonLauncher.exe"; Description: "Запустить лаунчер"; Flags: nowait postinstall skipifsilent
           EOF

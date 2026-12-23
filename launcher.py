@@ -1,16 +1,17 @@
-"""Лаунчер Minecraft с автообновлением сборки из GitHub.
+"""Лаунчер Minecraft для сервера NEON INDUSTRIES (Minecraft 26.3, Fabric).
 pip install -U minecraft-launcher-lib requests customtkinter tkinterdnd2 pillow
 """
+import math
 import base64, ctypes, hashlib, io, json, os, re, shutil, ssl, subprocess, sys, threading, time, uuid, webbrowser, zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from tkinter import filedialog, font as tkfont
+from tkinter import Canvas, Misc, filedialog, font as tkfont
 from urllib.parse import unquote, urlparse
 
 import customtkinter as ctk
 import requests
 import minecraft_launcher_lib as mll
-from PIL import Image, ImageTk
+from PIL import Image, ImageChops, ImageDraw, ImageTk
 
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -23,15 +24,13 @@ if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
 
 # ===== НАСТРОЙКИ =====
 REPO = "w5263808-maker/neon-industries"
-MC_VERSION = "1.21.1"
-LOADER = "neoforge"                 # fabric, forge, neoforge, quilt или None
+MC_VERSION = "26.3"
+LOADER = "fabric"                   # загрузчик для разрешённых клиентских модов
 LOADER_VERSION = None               # None = выбрать автоматически
-FOLDERS = ("mods/", "config/", "fancymenu_data/", "resourcepacks/",
-           "shaderpacks/", "icon.png")
 NICK_RE = re.compile(r"^[A-Za-z0-9_]{3,16}$")
 RAM_MIN, RAM_MAX = 1, 32
 GUI_SCALE_MIN, GUI_SCALE_MAX = 1, 5
-DEFAULT_SETTINGS = {"nick": "", "ram": 4, "gui_scale": 3, "fullscreen": False, "optional": []}
+DEFAULT_SETTINGS = {"nick": "", "ram": 4, "gui_scale": 3, "fullscreen": False, "optional": []}  # optional is filled with all mods in load_settings
 CATALOG_LIMIT = 20
 SORTS = {"По популярности": "downloads", "По релевантности": "relevance",
          "Новые": "newest", "Обновлённые": "updated"}
@@ -45,7 +44,6 @@ try:
     GAME.mkdir(parents=True, exist_ok=True)
 except OSError:   # файла нет или диск с папкой недоступен
     GAME = DEFAULT_GAME
-MANIFEST = GAME / "manifest.json"
 SETTINGS_FILE = GAME / "settings.json"
 LEGACY_NICK_FILE = GAME / "nick.txt"
 
@@ -2653,19 +2651,41 @@ LOGO = Image.open(io.BytesIO(base64.b64decode(
     "BKr6hrPqjD+aBo7qreA8H6Wyz2DJW02Qq19pEK6IiP8HbK6P/1qIyngAAAAASUVORK5CYII="
 )))
 
-LAUNCHER_VERSION = 4   # увеличивайте при каждом выпуске нового launcher.py
+LAUNCHER_VERSION = 6   # увеличивайте при каждом выпуске нового launcher.py
 # впишите свои ссылки; кнопки с пустой ссылкой не показываются
 LINKS = {"Discord": "", "Правила": "", "Карта сервера": ""}
-# необязательные клиентские моды: slug на Modrinth -> название
+SITE_RULES_URL = "https://w5263808-maker.github.io/neon-industries/#rules"
+# разрешённые клиентские моды: slug на Modrinth -> название
 OPTIONAL_MODS = {
     "sodium": "Sodium: больше FPS",
     "immediatelyfast": "ImmediatelyFast: быстрее интерфейс",
     "entityculling": "Entity Culling: не рисует скрытых мобов",
     "iris": "Iris: поддержка шейдеров",
-    "xaeros-minimap": "Миникарта Xaero",
+}
+# миникарты и читерские моды запрещены к добавлению
+FORBIDDEN_MOD_WORDS = (
+    ("миникарта", ("minimap", "xaero", "journeymap", "voxelmap", "worldmap",
+                   "reimamap", "mapatlas")),
+    ("читерский мод", (
+        "xray", "freecam", "killaura", "aimbot", "autoclicker", "triggerbot", "baritone",
+        "meteorclient", "wurst", "impactclient", "aristois", "bleachhack", "liquidbounce",
+        "rusherhack", "wallhack", "nofall", "scaffold", "tracers", "speedhack",
+        "antiknockback", "noclip", "nuker", "playeresp", "chestesp", "mobesp",
+        "cheat", "hackedclient",
+    )),
+)
+FORBIDDEN_MOD_TOKENS = {
+    "esp": "читерский мод", "reach": "читерский мод", "aura": "читерский мод",
+    "fly": "читерский мод", "velocity": "читерский мод", "hack": "читерский мод",
+    "map": "миникарта", "maps": "миникарта",
 }
 GAME_LOG = GAME / "game.log"
 OPTIONAL_FILE = GAME / "optional.json"
+MODS_STATE_FILE = GAME / "mods_state.json"
+MODS_DIR = GAME / "mods"
+MODS_BLOCKED = GAME / "mods_blocked"
+MODS_LEGACY = GAME / "mods_legacy"
+MODS_LOCK = threading.RLock()
 
 
 NETWORK_ERRORS = (requests.RequestException, ssl.SSLError, ConnectionError, TimeoutError)
@@ -2716,70 +2736,239 @@ def markdown_parts(text):
     return [(part, i % 2 == 1) for i, part in enumerate(parts) if part]
 
 
-def jar_mod_ids(source):
-    ids = set()
+def jar_mod_info(source):
+    """Return (ids, names, loader) parsed from a mod jar."""
+    ids, names, loader = set(), set(), None
     try:
         with zipfile.ZipFile(source) as z:
-            names = z.namelist()
-            if "META-INF/neoforge.mods.toml" in names:
+            entries = set(z.namelist())
+            if "fabric.mod.json" in entries:
+                loader = "fabric"
+                try:
+                    meta = json.loads(z.read("fabric.mod.json").decode("utf-8", "ignore"))
+                except ValueError:
+                    meta = {}
+                if isinstance(meta, dict):
+                    if meta.get("id"):
+                        ids.add(str(meta["id"]))
+                    if meta.get("name"):
+                        names.add(str(meta["name"]))
+            for toml_name in ("META-INF/neoforge.mods.toml", "META-INF/mods.toml"):
+                if toml_name not in entries:
+                    continue
+                loader = loader or "neoforge"
                 section = ""
-                for line in z.read("META-INF/neoforge.mods.toml").decode("utf-8", "ignore").splitlines():
+                for line in z.read(toml_name).decode("utf-8", "ignore").splitlines():
                     line = line.strip()
                     if line.startswith("["):
                         section = line
-                    m = re.match(r"""modId\s*=\s*["']([\w-]+)""", line)
-                    if m and section.startswith("[[mods]]"):
-                        ids.add(m.group(1))
-            else:
-                for n in names:
-                    if n.startswith("META-INF/jarjar/") and n.endswith(".jar"):
-                        ids |= jar_mod_ids(io.BytesIO(z.read(n)))
+                        continue
+                    if not section.startswith("[[mods]]"):
+                        continue
+                    for key, bucket in (("modId", ids), ("displayName", names)):
+                        m = re.match(rf"""{key}\s*=\s*["']([^"']+)["']""", line)
+                        if m:
+                            bucket.add(m.group(1))
     except (OSError, zipfile.BadZipFile):
         pass
-    return ids
+    return ids, names, loader
 
 
-def apply_optional(enabled, log):
-    old = set(json.loads(OPTIONAL_FILE.read_text("utf-8"))) if OPTIONAL_FILE.exists() else set()
-    if not enabled and not old:
-        return
-    mods = GAME / "mods"
-    mods.mkdir(parents=True, exist_ok=True)
-    pack = {j.name for j in mods.glob("*.jar")} - old
-    pack_ids = set().union(*[jar_mod_ids(mods / n) for n in pack])
-    queue, seen, keep = list(enabled), set(), set()
-    while queue:
-        project = queue.pop(0)
-        if project in seen or (project in ("sodium", "iris") and pack_ids & {"embeddium", "rubidium"}):
+def jar_mod_ids(source):
+    return jar_mod_info(source)[0]
+
+
+def fabric_mc_dep(source):
+    """Return the minecraft dependency string from fabric.mod.json."""
+    try:
+        with zipfile.ZipFile(source) as z:
+            meta = json.loads(z.read("fabric.mod.json").decode("utf-8", "ignore"))
+        dep = (meta.get("depends") or {}).get("minecraft")
+        if isinstance(dep, list):
+            return " ".join(str(x) for x in dep)
+        return str(dep) if dep else ""
+    except Exception:
+        return ""
+
+
+def forbidden_mod_reason(*texts):
+    """Return 'миникарта'/'читерский мод' when any name/id is forbidden."""
+    for text in texts:
+        if not text:
             continue
-        seen.add(project)
-        log(f"Проверяю мод {project}...")
-        r = retry_network(lambda: requests.get(f"https://api.modrinth.com/v2/project/{project}/version",
-                         params={"game_versions": json.dumps([MC_VERSION]), "loaders": json.dumps([LOADER])},
-                         headers=MODRINTH_HEADERS, timeout=20), log)
-        r.raise_for_status()
-        if not r.json():
-            log(f"Нет версии {project} для {MC_VERSION}")
+        low = str(text).lower()
+        compact = re.sub(r"[^a-z0-9]", "", low)
+        tokens = set(re.findall(r"[a-z0-9]+", low))
+        for reason, needles in FORBIDDEN_MOD_WORDS:
+            if any(needle in compact for needle in needles):
+                return reason
+        for token, reason in FORBIDDEN_MOD_TOKENS.items():
+            if token in tokens:
+                return reason
+    return None
+
+
+def mod_forbidden_reason(path):
+    ids, names, _loader = jar_mod_info(path)
+    return forbidden_mod_reason(Path(path).name, *ids, *names)
+
+
+def _safe_mod_filename(raw):
+    name = re.sub(r"[^\w .\-()+@]", "_", Path(raw.replace("\\", "/")).name).strip(" .")
+    if not name.lower().endswith(".jar"):
+        name += ".jar"
+    return name or "mod.jar"
+
+
+def _move_file(path, folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / path.name
+    if target.exists():
+        target.unlink()
+    path.replace(target)
+    return target
+
+
+def cleanup_mods(log):
+    """Move forbidden and incompatible jars out of mods/ before launch."""
+    with MODS_LOCK:
+        if not MODS_DIR.is_dir():
+            return
+        blocked = legacy = 0
+        for jar in sorted(MODS_DIR.glob("*.jar")):
+            if mod_forbidden_reason(jar):
+                _move_file(jar, MODS_BLOCKED)
+                blocked += 1
+                continue
+            _ids, _names, loader = jar_mod_info(jar)
+            if loader != "fabric":
+                _move_file(jar, MODS_LEGACY)
+                legacy += 1
+                continue
+            dep = fabric_mc_dep(jar)
+            if dep and "*" not in dep and MC_VERSION not in dep:
+                _move_file(jar, MODS_LEGACY)
+                legacy += 1
+        if blocked:
+            log(f"Запрещённые моды убраны в mods_blocked: {blocked}")
+        if legacy:
+            log(f"Старые моды перенесены в mods_legacy: {legacy}")
+
+
+def apply_optional(enabled, log=None):
+    log = log or (lambda _text: None)
+    with MODS_LOCK:
+        old = set()
+        if OPTIONAL_FILE.exists():
+            try:
+                old = set(json.loads(OPTIONAL_FILE.read_text("utf-8")))
+            except (ValueError, OSError):
+                old = set()
+        mods = MODS_DIR
+        mods.mkdir(parents=True, exist_ok=True)
+        queue, seen, keep = list(enabled), set(), set()
+        while queue:
+            project = queue.pop(0)
+            if project in seen:
+                continue
+            seen.add(project)
+            log(f"Проверяю мод {project}...")
+            r = retry_network(lambda: requests.get(f"https://api.modrinth.com/v2/project/{project}/version",
+                             params={"game_versions": json.dumps([MC_VERSION]), "loaders": json.dumps([LOADER])},
+                             headers=MODRINTH_HEADERS, timeout=20), log)
+            r.raise_for_status()
+            versions = r.json()
+            if not versions:
+                log(f"Нет версии {project} для {MC_VERSION}")
+                continue
+            version = versions[0]
+            file = next((f for f in version["files"] if f.get("primary")), version["files"][0])
+            name = _safe_mod_filename(file["filename"])
+            target = mods / name
+            if not target.exists():
+                data = retry_network(lambda: requests.get(file["url"], headers=MODRINTH_HEADERS, timeout=120), log)
+                data.raise_for_status()
+                part = mods / (name + ".part")
+                try:
+                    part.write_bytes(data.content)
+                    if (not zipfile.is_zipfile(part) or mod_forbidden_reason(part)
+                            or jar_mod_info(part)[2] != "fabric"):
+                        log(f"Пропущен мод {name}: не подходит для Fabric {MC_VERSION}")
+                        continue
+                    dep = fabric_mc_dep(part)
+                    if dep and "*" not in dep and MC_VERSION not in dep:
+                        log(f"Пропущен мод {name}: не для Minecraft {MC_VERSION}")
+                        continue
+                    part.replace(target)
+                finally:
+                    part.unlink(missing_ok=True)
+            ids = jar_mod_ids(target)
+            duplicate = next((j for j in mods.glob("*.jar")
+                              if j.name != name and j.name not in old and ids & jar_mod_ids(j)), None)
+            if duplicate:
+                target.unlink(missing_ok=True)
+                log(f"Мод {project} уже установлен: {duplicate.name}")
+                continue
+            keep.add(name)
+            queue += [d["project_id"] for d in version.get("dependencies", [])
+                      if d.get("dependency_type") == "required" and d.get("project_id")]
+        for name in old - keep:
+            (mods / name).unlink(missing_ok=True)
+        if keep:
+            OPTIONAL_FILE.write_text(json.dumps(sorted(keep)), "utf-8")
+        else:
+            OPTIONAL_FILE.unlink(missing_ok=True)
+
+
+def add_local_mod(src):
+    """Validate and copy a custom Fabric mod for MC_VERSION. Returns (ok, message)."""
+    src = Path(src)
+    if not src.is_file() or src.suffix.lower() != ".jar":
+        return False, f"{src.name}: нужен файл .jar"
+    if not zipfile.is_zipfile(src):
+        return False, f"{src.name}: не jar-архив"
+    reason = mod_forbidden_reason(src)
+    if reason:
+        return False, f"Запрещено добавлять ({reason}): {src.name}"
+    ids, _names, loader = jar_mod_info(src)
+    if loader != "fabric":
+        return False, f"{src.name}: нужен мод для Fabric {MC_VERSION}"
+    dep = fabric_mc_dep(src)
+    if dep and "*" not in dep and MC_VERSION not in dep:
+        return False, f"{src.name}: мод не для Minecraft {MC_VERSION}"
+    MODS_DIR.mkdir(parents=True, exist_ok=True)
+    target = MODS_DIR / _safe_mod_filename(src.name)
+    if target.exists() and target.resolve() == src.resolve():
+        return True, f"Уже установлен: {target.name}"
+    duplicate = next((j for j in MODS_DIR.glob("*.jar") if j.name != target.name and ids & jar_mod_ids(j)), None)
+    if duplicate:
+        return False, f"{src.name}: этот мод уже установлен ({duplicate.name})"
+    shutil.copy2(src, target)
+    return True, f"Добавлен мод: {target.name}"
+
+
+def list_custom_mods():
+    """Return (filename, path) for compatible jars in mods/ not managed by launcher."""
+    managed = set()
+    if OPTIONAL_FILE.exists():
+        try:
+            managed = set(json.loads(OPTIONAL_FILE.read_text("utf-8")))
+        except (ValueError, OSError):
+            managed = set()
+    if not MODS_DIR.is_dir():
+        return []
+    items = []
+    for p in MODS_DIR.glob("*.jar"):
+        if p.name in managed:
             continue
-        version = r.json()[0]
-        file = next((f for f in version["files"] if f.get("primary")), version["files"][0])
-        name = Path(file["filename"]).name
-        if name in pack:
+        _ids, _names, loader = jar_mod_info(p)
+        if loader != "fabric":
             continue
-        target = mods / name
-        if not target.exists():
-            data = retry_network(lambda: requests.get(file["url"], headers=MODRINTH_HEADERS, timeout=120), log)
-            data.raise_for_status()
-            target.write_bytes(data.content)
-        if jar_mod_ids(target) & pack_ids:   # этот мод уже есть в сборке
-            target.unlink()
+        dep = fabric_mc_dep(p)
+        if (dep and "*" not in dep and MC_VERSION not in dep) or mod_forbidden_reason(p):
             continue
-        keep.add(name)
-        queue += [d["project_id"] for d in version.get("dependencies", [])
-                  if d.get("dependency_type") == "required" and d.get("project_id")]
-    for name in old - keep:
-        (mods / name).unlink(missing_ok=True)
-    OPTIONAL_FILE.write_text(json.dumps(sorted(keep)), "utf-8")
+        items.append((p.name, p))
+    return sorted(items, key=lambda item: item[0].lower())
 
 
 def explain_crash(code):
@@ -2817,89 +3006,37 @@ def update_launcher():
 
 
 # ===== ЦВЕТА =====
-BG = "#04030c"
-SIDEBAR = "#0e0a1a"
-CARD = "#140f24"
-CARD2 = "#221a3a"
-BORDER = "#3a2d5e"
+BG = "#0a0813"
+SIDEBAR = "#110d1f"
+CARD = "#171229"
+CARD2 = "#241d3d"
+BORDER = "#3a3060"
 ACCENT = "#7c16e8"
 ACCENT_HOVER = "#9128ff"
-TEXT = "#eeeeee"
-MUTED = "#a6a6a6"
+TEXT = "#f3f0fa"
+MUTED = "#a39cbb"
 DANGER = "#e8776a"
 # ================
 
 
-def sync_pack(log):
-    log("Проверяю обновления сборки...")
-    r = requests.get(f"https://api.github.com/repos/{REPO}/releases/latest", timeout=30)
-    r.raise_for_status()
-    asset = next((a for a in r.json()["assets"] if a["name"].lower().endswith(".zip")), None)
-    if asset is None:
-        raise RuntimeError("В последнем релизе нет zip-архива")
-    version = f"{asset['id']} {asset['updated_at']}"
-    state = json.loads(MANIFEST.read_text("utf-8")) if MANIFEST.exists() else {}
-    old = state.get("files", {})
-    if state.get("version") == version and all((GAME / n).exists() for n in old):
-        return
-
-    archive = GAME / "pack.zip.part"
-    with requests.get(asset["browser_download_url"], stream=True, timeout=120) as r:
-        r.raise_for_status()
-        done = 0
-        with archive.open("wb") as f:
-            for chunk in r.iter_content(1024 * 1024):
-                f.write(chunk)
-                done += len(chunk)
-                log(f"Скачиваю сборку: {done * 100 // asset['size']}%")
-
-    log("Распаковываю...")
-    files = {}
-    with zipfile.ZipFile(archive) as z:
-        for info in z.infolist():
-            # в архиве всё лежит внутри одной общей папки, её отрезаем
-            name = info.filename
-            if not name.startswith(FOLDERS):
-                name = name.partition("/")[2]
-            if info.is_dir() or not name.startswith(FOLDERS):
-                continue
-            path = GAME / name
-            if not path.resolve().is_relative_to(GAME.resolve()):
-                raise RuntimeError(f"Небезопасный путь: {name}")
-            files[name] = info.CRC
-            # настройки игрока не трогаем, пока файл не изменился в сборке
-            if name.startswith("config/") and path.exists() and old.get(name) == info.CRC:
-                continue
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(z.read(info))
-    if not any(n.startswith("mods/") for n in files):
-        raise RuntimeError("В архиве не найдена папка mods")
-    for name in old.keys() - files.keys():
-        (GAME / name).unlink(missing_ok=True)
-    MANIFEST.write_text(json.dumps({"version": version, "files": files}), "utf-8")
-    archive.unlink()
-
-
 def load_settings():
     s = dict(DEFAULT_SETTINGS)
-    if SETTINGS_FILE.exists():
-        try:
-            raw = json.loads(SETTINGS_FILE.read_text("utf-8"))
-            if isinstance(raw, dict):
-                if isinstance(raw.get("nick"), str):
-                    s["nick"] = raw["nick"]
-                if isinstance(raw.get("ram"), (int, float)) and not isinstance(raw.get("ram"), bool):
-                    s["ram"] = int(raw["ram"])
-                if isinstance(raw.get("gui_scale"), (int, float)) and not isinstance(raw.get("gui_scale"), bool):
-                    s["gui_scale"] = int(raw["gui_scale"])
-                if isinstance(raw.get("fullscreen"), bool):
-                    s["fullscreen"] = raw["fullscreen"]
-        except (ValueError, OSError):
-            pass
+    s["optional"] = list(OPTIONAL_MODS)   # enable all allowed Fabric mods on the first run
     try:
-        s["optional"] = [m for m in json.loads(SETTINGS_FILE.read_text("utf-8"))["optional"] if m in OPTIONAL_MODS]
-    except Exception:
-        s["optional"] = []
+        raw = json.loads(SETTINGS_FILE.read_text("utf-8"))
+    except (OSError, ValueError):
+        raw = None
+    if isinstance(raw, dict):
+        if isinstance(raw.get("nick"), str):
+            s["nick"] = raw["nick"]
+        if isinstance(raw.get("ram"), (int, float)) and not isinstance(raw.get("ram"), bool):
+            s["ram"] = int(raw["ram"])
+        if isinstance(raw.get("gui_scale"), (int, float)) and not isinstance(raw.get("gui_scale"), bool):
+            s["gui_scale"] = int(raw["gui_scale"])
+        if isinstance(raw.get("fullscreen"), bool):
+            s["fullscreen"] = raw["fullscreen"]
+        if isinstance(raw.get("optional"), list):
+            s["optional"] = [m for m in raw["optional"] if m in OPTIONAL_MODS]
     if not s["nick"] and LEGACY_NICK_FILE.exists():
         s["nick"] = LEGACY_NICK_FILE.read_text("utf-8").strip()
     s["ram"] = max(RAM_MIN, min(RAM_MAX, s["ram"]))
@@ -2943,22 +3080,6 @@ def apply_game_options(settings):
     options_file.write_text("\n".join(lines) + "\n", "utf-8")
 
 
-def apply_early_window_workaround():
-    """Disable NeoForge early window on macOS to avoid fullscreen startup hangs."""
-    if sys.platform != "darwin":
-        return
-    fml_config = GAME / "config" / "fml.toml"
-    text = fml_config.read_text("utf-8") if fml_config.exists() else ""
-    if re.search(r"(?m)^\s*earlyWindowControl\s*=\s*true\s*$", text):
-        text = re.sub(r"(?m)^(\s*earlyWindowControl\s*=\s*)true\s*$", r"\1false", text)
-    elif not re.search(r"(?m)^\s*earlyWindowControl\s*=", text):
-        text = (text.rstrip("\n") + "\n" if text else "") + "earlyWindowControl = false\n"
-    else:
-        return
-    fml_config.parent.mkdir(parents=True, exist_ok=True)
-    fml_config.write_text(text, "utf-8")
-
-
 def clean_pack_filename(raw):
     """Make a downloaded resource pack name safe and end it with .zip."""
     raw = Path(raw.replace("\\", "/")).name
@@ -2988,6 +3109,8 @@ def format_downloads(count):
 
 def search_modrinth(query, sort, offset=0, kind="resourcepack"):
     facets = [[f"project_type:{kind}"], [f"versions:{MC_VERSION}"]]
+    if kind == "mod":
+        facets.append(["categories:fabric"])
     params = {"query": query, "facets": json.dumps(facets), "limit": CATALOG_LIMIT,
               "offset": offset, "index": SORTS[sort]}
     r = requests.get("https://api.modrinth.com/v2/search", params=params,
@@ -2996,6 +3119,7 @@ def search_modrinth(query, sort, offset=0, kind="resourcepack"):
     data = r.json()
     items = [{
         "id": h["project_id"],
+        "slug": h.get("slug") or "",
         "title": h.get("title") or h.get("slug") or "Без названия",
         "desc": h.get("description") or "",
         "author": h.get("author") or "автор неизвестен",
@@ -3017,11 +3141,14 @@ def read_pack_icon(path):
         return None
 
 
-def fetch_modrinth_versions(project_id):
+def fetch_modrinth_versions(project_id, kind="resourcepack"):
+    params = {"game_versions": json.dumps([MC_VERSION])}
+    if kind == "mod":
+        params["loaders"] = json.dumps([LOADER])
     r = requests.get(f"https://api.modrinth.com/v2/project/{project_id}/version",
-                     params={"game_versions": json.dumps([MC_VERSION])},
-                     headers=MODRINTH_HEADERS, timeout=20)
+                     params=params, headers=MODRINTH_HEADERS, timeout=20)
     r.raise_for_status()
+    clean = _safe_mod_filename if kind == "mod" else clean_pack_filename
     versions = []
     for v in r.json():
         files = []
@@ -3030,7 +3157,7 @@ def fetch_modrinth_versions(project_id):
                 continue
             files.append({
                 "url": f["url"],
-                "filename": clean_pack_filename(f.get("filename") or "pack.zip"),
+                "filename": clean(f.get("filename") or ("mod.jar" if kind == "mod" else "pack.zip")),
                 "size": int(f.get("size") or 0),
                 "primary": bool(f.get("primary")),
             })
@@ -3038,14 +3165,279 @@ def fetch_modrinth_versions(project_id):
             continue
         files.sort(key=lambda x: not x["primary"])
         versions.append({
+            "id": v.get("id") or "",
             "name": v.get("name") or v.get("version_number") or "Без названия",
             "number": v.get("version_number") or "",
             "date": (v.get("date_published") or "")[:10],
             "downloads": v.get("downloads") or 0,
             "game_versions": v.get("game_versions") or [MC_VERSION],
             "files": files,
+            "dependencies": v.get("dependencies") or [],
+            "required": [d.get("project_id") for d in (v.get("dependencies") or [])
+                         if d.get("dependency_type") == "required" and d.get("project_id")],
         })
     return versions
+
+
+def _safe_mod_record(version, project_id=None):
+    """Normalize a Modrinth version (raw API or fetched) into the saved record."""
+    if not isinstance(version, dict):
+        return None
+    files = []
+    for f in version.get("files") or []:
+        if not isinstance(f, dict) or not f.get("url"):
+            continue
+        files.append({
+            "url": f["url"],
+            "filename": _safe_mod_filename(f.get("filename") or f"{project_id or 'mod'}.jar"),
+            "primary": bool(f.get("primary")),
+        })
+    files.sort(key=lambda x: not x["primary"])
+    if not files:
+        return None
+    deps = []
+    raw_deps = version.get("dependencies")
+    if isinstance(raw_deps, list):
+        for d in raw_deps:
+            if isinstance(d, dict):
+                if d.get("dependency_type", "required") == "required" and d.get("project_id"):
+                    if d["project_id"] not in deps:
+                        deps.append(d["project_id"])
+            elif isinstance(d, str) and d not in deps:
+                deps.append(d)
+    for d in version.get("required") or []:
+        if d and d not in deps:
+            deps.append(d)
+    return {
+        "version_id": str(version.get("id") or version.get("version_id") or ""),
+        "number": str(version.get("number") or version.get("version_number") or ""),
+        "name": str(version.get("name") or version.get("number") or version.get("version_number") or ""),
+        "date": str(version.get("date") or (version.get("date_published") or "")[:10]),
+        "files": files[:1],
+        "deps": deps,
+    }
+
+
+def _record_file(record):
+    files = record.get("files") if isinstance(record, dict) else None
+    return files[0] if isinstance(files, list) and files and isinstance(files[0], dict) else None
+
+
+def load_mods_state():
+    with MODS_LOCK:
+        try:
+            raw = json.loads(MODS_STATE_FILE.read_text("utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("projects"), dict):
+                return {"projects": raw["projects"]}
+        except (OSError, ValueError):
+            pass
+        return {"projects": {}}
+
+
+def save_mods_state(state):
+    with MODS_LOCK:
+        try:
+            GAME.mkdir(parents=True, exist_ok=True)
+            tmp = MODS_STATE_FILE.with_name(MODS_STATE_FILE.name + ".tmp")
+            tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), "utf-8")
+            tmp.replace(MODS_STATE_FILE)
+        except OSError:
+            pass
+
+
+def mod_version_installed(record):
+    file_info = _record_file(record)
+    if not file_info:
+        return False
+    name = _safe_mod_filename(file_info.get("filename") or "")
+    return bool(name) and (MODS_DIR / name).is_file()
+
+
+def same_mod_version(a, b):
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    if a.get("version_id") and b.get("version_id"):
+        return a["version_id"] == b["version_id"]
+    if a.get("number") and b.get("number"):
+        return a["number"] == b["number"]
+    fa, fb = _record_file(a), _record_file(b)
+    return bool(fa and fb and fa.get("filename") == fb.get("filename"))
+
+
+def mod_current_info(project_id):
+    """Return (current_record, history) for an installed Modrinth mod."""
+    state = load_mods_state()
+    entry = state["projects"].get(project_id)
+    if not isinstance(entry, dict):
+        return None, []
+    cur = entry.get("current")
+    if not mod_version_installed(cur):
+        cur = None
+    history = [h for h in (entry.get("history") or []) if isinstance(h, dict)]
+    return cur, history
+
+
+def _remember_mod_install(project_id, record, had_previous=False):
+    with MODS_LOCK:
+        state = load_mods_state()
+        projects = state["projects"]
+        entry = projects.get(project_id)
+        entry = dict(entry) if isinstance(entry, dict) else {}
+        cur = entry.get("current")
+        history = [h for h in (entry.get("history") or []) if isinstance(h, dict)]
+        if (isinstance(cur, dict) and not same_mod_version(cur, record)
+                and (had_previous or mod_version_installed(cur))):
+            if not history or not same_mod_version(history[-1], cur):
+                history.append(cur)
+            history = history[-5:]
+        entry["current"] = record
+        entry["history"] = history
+        entry.pop("redo", None)
+        projects[project_id] = entry
+        save_mods_state(state)
+
+
+def forget_removed_mod(filename):
+    """Drop catalog metadata after a mod jar is removed from mods/."""
+    with MODS_LOCK:
+        state = load_mods_state()
+        changed = False
+        for project_id, entry in list(state["projects"].items()):
+            if not isinstance(entry, dict):
+                continue
+            cur = entry.get("current")
+            file_info = _record_file(cur)
+            if file_info and _safe_mod_filename(file_info.get("filename") or "") == filename:
+                del state["projects"][project_id]
+                changed = True
+        if changed:
+            save_mods_state(state)
+
+
+def _install_mod_file(project_id, record, log=None):
+    """Download and validate the primary jar of record. Returns (ok, filename|error)."""
+    file_info = _record_file(record)
+    if not file_info or not file_info.get("url"):
+        return False, "у мода нет файла для скачивания"
+    name = _safe_mod_filename(file_info.get("filename") or f"{project_id}.jar")
+    MODS_DIR.mkdir(parents=True, exist_ok=True)
+    target = MODS_DIR / name
+    part = MODS_DIR / (name + ".part")
+    try:
+        if log:
+            log(f"Скачиваю {name}...")
+        data = retry_network(lambda: requests.get(file_info["url"], headers=MODRINTH_HEADERS, timeout=120), log)
+        data.raise_for_status()
+        part.write_bytes(data.content)
+        if not zipfile.is_zipfile(part):
+            return False, f"{name}: файл не jar-архив"
+        reason = mod_forbidden_reason(part)
+        if reason:
+            return False, f"Запрещено ({reason}): {name}"
+        ids, _names, loader = jar_mod_info(part)
+        if loader != "fabric":
+            return False, f"{name}: нужен мод для Fabric {MC_VERSION}"
+        dep = fabric_mc_dep(part)
+        if dep and "*" not in dep and MC_VERSION not in dep:
+            return False, f"{name}: мод не для Minecraft {MC_VERSION}"
+        managed = set()
+        if OPTIONAL_FILE.exists():
+            try:
+                managed = set(json.loads(OPTIONAL_FILE.read_text("utf-8")))
+            except (ValueError, OSError):
+                managed = set()
+        for old in list(MODS_DIR.glob("*.jar")):
+            if old.name == name or not (ids & jar_mod_ids(old)):
+                continue
+            if old.name in managed:
+                return False, f"мод уже включён в разрешённых: {old.name}"
+            old.unlink(missing_ok=True)
+        part.replace(target)
+        return True, name
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def install_modrinth_mod(project_id, log=None, seen=None, version=None, update_history=True):
+    """Install a Fabric mod and its required dependencies from Modrinth. Returns (ok, message)."""
+    log = log or (lambda _text: None)
+    with MODS_LOCK:
+        seen = set() if seen is None else seen
+        if project_id in seen:
+            return True, ""
+        seen.add(project_id)
+        if version is None:
+            log(f"Смотрю мод на Modrinth: {project_id}...")
+            r = retry_network(lambda: requests.get(
+                f"https://api.modrinth.com/v2/project/{project_id}/version",
+                params={"game_versions": json.dumps([MC_VERSION]), "loaders": json.dumps([LOADER])},
+                headers=MODRINTH_HEADERS, timeout=20), log)
+            r.raise_for_status()
+            versions = r.json()
+            if not versions:
+                return False, f"у мода нет версии для Fabric {MC_VERSION}"
+            version = versions[0]
+        record = _safe_mod_record(version, project_id)
+        file_info = _record_file(record)
+        if not file_info:
+            return False, "у мода нет файла для скачивания"
+        name = file_info["filename"]
+        cur, _history = mod_current_info(project_id)
+        if cur and same_mod_version(cur, record):
+            installed_name = name
+            own = f"Уже установлен: {name}"
+        else:
+            had_previous = cur is not None
+            ok, result = _install_mod_file(project_id, record, log)
+            if not ok:
+                return False, result
+            installed_name = result
+            own = f"Установлен: {installed_name}"
+            if update_history:
+                _remember_mod_install(project_id, record, had_previous)
+        notes = [own]
+        for dep_id in record.get("deps") or []:
+            ok, msg = install_modrinth_mod(dep_id, log, seen)
+            if not ok:
+                return False, f"{installed_name}: не установил зависимость — {msg}"
+            if msg and msg not in notes:
+                notes.append(msg)
+        return True, "; ".join(notes)
+
+
+def rollback_modrinth_mod(project_id, log=None):
+    """Restore the previous installed version of a catalog mod. Returns (ok, message)."""
+    log = log or (lambda _text: None)
+    with MODS_LOCK:
+        state = load_mods_state()
+        entry = state["projects"].get(project_id)
+        if not isinstance(entry, dict):
+            return False, "нечего откатывать: мод не ставился из каталога"
+        history = [h for h in (entry.get("history") or []) if isinstance(h, dict)]
+        if not history:
+            return False, "нет предыдущей версии для отката"
+        record = history[-1]
+        ok, result = _install_mod_file(project_id, record, log)
+        if not ok:
+            return False, result
+        state = load_mods_state()
+        entry = state["projects"].get(project_id)
+        if isinstance(entry, dict):
+            history = [h for h in (entry.get("history") or []) if isinstance(h, dict)]
+            if history:
+                history.pop()
+            entry["current"] = record
+            entry["history"] = history
+            save_mods_state(state)
+        label = record.get("number") or record.get("name") or "?"
+        notes = [f"Откатил на версию {label}: {result}"]
+        for dep_id in record.get("deps") or []:
+            ok, msg = install_modrinth_mod(dep_id, log)
+            if not ok:
+                return False, f"{result}: не установил зависимость — {msg}"
+            if msg and msg not in notes:
+                notes.append(msg)
+        return True, "; ".join(notes)
 
 
 def format_size(size):
@@ -3134,16 +3526,18 @@ def list_resourcepacks():
 
 
 def ensure_java(version, log):
-    """Install the Java runtime needed by this version if it is missing."""
+    """Install the Java runtime needed by this version if missing. Returns the java path."""
     runtime = mll.runtime.get_version_runtime_information(version, str(GAME))
     if runtime is None:
-        return
-    if mll.runtime.get_executable_path(runtime["name"], str(GAME)) is not None:
-        return
-    log(f"Устанавливаю Java {runtime['javaMajorVersion']}...")
-    mll.runtime.install_jvm_runtime(runtime["name"], str(GAME), callback={"setStatus": log})
-    if mll.runtime.get_executable_path(runtime["name"], str(GAME)) is None:
-        raise RuntimeError("не удалось установить Java, попробуйте перезапустить лаунчер")
+        return None
+    java = mll.runtime.get_executable_path(runtime["name"], str(GAME))
+    if java is None:
+        log(f"Устанавливаю Java {runtime['javaMajorVersion']}...")
+        mll.runtime.install_jvm_runtime(runtime["name"], str(GAME), callback={"setStatus": log})
+        java = mll.runtime.get_executable_path(runtime["name"], str(GAME))
+        if java is None:
+            raise RuntimeError("не удалось установить Java, попробуйте перезапустить лаунчер")
+    return java
 
 
 def install_game(log):
@@ -3153,10 +3547,308 @@ def install_game(log):
         mll.install.install_minecraft_version(MC_VERSION, str(GAME), callback=callback)
         version = MC_VERSION
     else:
+        # Fabric installer is a jar, so install vanilla and its Java runtime first
+        mll.install.install_minecraft_version(MC_VERSION, str(GAME), callback=callback)
+        java = ensure_java(MC_VERSION, log)
         loader = mll.mod_loader.get_mod_loader(LOADER)
-        version = loader.install(MC_VERSION, str(GAME), loader_version=LOADER_VERSION, callback=callback)
+        version = loader.install(MC_VERSION, str(GAME), loader_version=LOADER_VERSION,
+                                 callback=callback, java=java)
     ensure_java(version, log)
     return version
+
+
+def line_icon(name, color):
+    """Гладкие контурные значки меню."""
+    img = Image.new("RGBA", (96, 96))
+    d = ImageDraw.Draw(img)
+
+    def line(*points):
+        d.line(points, fill=color, width=8, joint="curve")
+        for x, y in (points[0], points[-1]):
+            d.ellipse((x - 4, y - 4, x + 3, y + 3), fill=color)
+
+    def box(*xy):
+        d.rounded_rectangle(xy, 9, outline=color, width=8)
+
+    if name == "play":
+        d.polygon([(28, 17), (80, 48), (28, 79)], fill=color)
+        line((28, 17), (80, 48), (28, 79), (28, 17))
+    elif name == "packs":
+        for x in (10, 52):
+            for y in (10, 52):
+                box(x, y, x + 34, y + 34)
+    elif name == "mods":  # блок
+        line((48, 9), (83, 29), (83, 67), (48, 87), (13, 67), (13, 29), (48, 9))
+        line((13, 29), (48, 49), (83, 29))
+        line((48, 49), (48, 87))
+    elif name == "shaders":  # солнце
+        d.ellipse((29, 29, 67, 67), outline=color, width=8)
+        for a, b in (((48, 6), (48, 14)), ((48, 82), (48, 90)), ((6, 48), (14, 48)), ((82, 48), (90, 48)),
+                     ((19, 19), (24, 24)), ((72, 72), (77, 77)), ((19, 77), (24, 72)), ((72, 24), (77, 19))):
+            line(a, b)
+    elif name == "news":
+        box(16, 8, 80, 88)
+        for y, end in ((30, 64), (48, 64), (66, 50)):
+            line((32, y), (end, y))
+    else:  # настройки: ползунки
+        for y, x in ((20, 62), (48, 32), (76, 56)):
+            line((12, y), (84, y))
+            d.ellipse((x - 12, y - 12, x + 12, y + 12), fill=color)
+    return ctk.CTkImage(light_image=img, dark_image=img, size=(20, 20))
+
+
+def fetch_skin(nick):
+    """Лицензионный скин Mojang и признак тонких рук или None."""
+    for url in (f"https://api.mojang.com/users/profiles/minecraft/{nick}",
+                f"https://api.minecraftservices.com/minecraft/profile/lookup/name/{nick}"):
+        r = requests.get(url, timeout=10)
+        if r.status_code == 200:
+            break
+        if r.status_code in (204, 404):
+            return None
+    r.raise_for_status()
+    profile = requests.get("https://sessionserver.mojang.com/session/minecraft/profile/"
+                           + r.json()["id"], timeout=10)
+    profile.raise_for_status()
+    textures = json.loads(base64.b64decode(profile.json()["properties"][0]["value"]))["textures"]
+    if "SKIN" not in textures:
+        return None
+    data = requests.get(textures["SKIN"]["url"].replace("http://", "https://"), timeout=10)
+    data.raise_for_status()
+    skin = Image.open(io.BytesIO(data.content)).convert("RGBA")
+    return skin, textures["SKIN"].get("metadata", {}).get("model") == "slim"
+
+
+def uv_faces(u, v, w, h, d):
+    """Развёртка блока в скине: перед, зад, правый бок, левый бок, верх, низ."""
+    return ((u + d, v + d, w, h), (u + 2 * d + w, v + d, w, h), (u, v + d, d, h),
+            (u + d + w, v + d, d, h), (u + d, v, w, d), (u + d + w, v, w, d))
+
+
+# стандартный скин Стива из Minecraft
+STEVE_PNG = (
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAMAAACdt4HsAAAAdVBMVEUAAAAKvLwAzMwmGgokGAgrHg0zJBE/KhW3g2uzeV5SPYn/"
+    "//+qclmbY0mQWT8Af38AaGhVVVWUYD52SzOBUzmPXj5JJRBCHQp3QjVqQDA0JRIoKCg3Nzc/Pz9KSko6MYlBNZtGOqUDenoFiIgE"
+    "lZUApKQAr6/wvakZAAAAAXRSTlMAQObYZgAAAolJREFUeNrt1l1rHucZReFrj/whu5hSCCQtlOTE/f+/Jz4q9Cu0YIhLcFVpVg+F"
+    "sOCVehi8jmZgWOzZz33DM4CXlum3gH95GgeAzQZVeL4gTm6Cbp4vqFkD8HwBazPY8wWbMq9utu3mNZ5fotVezbzOE3kBEFbaZuc8"
+    "kb00NTMUbWJp678Xf2GV7RRtx1TDQQ6XBNvsmL2+2vHq1TftmMPIyAWujtN2cl274ua2jpVpZneXEjjo7XW1q53V9ds4ODO5xIuh"
+    "vGHvfLI3aixauig415uuO2+vl9+cncfsFw25zL650fXn687jqnXuP68/X3+eV3zE7y6u9eB73MlfAcfbTf3yR8CfAX+if8S/H5/E"
+    "AbAxj5LN48tULvEBOh8V1AageMTXe2YHAOwHbZxrzPkSR3+ffr8TR2JDzE/4Fj8CDgEwDsW+q+9GsR07hhg2CsALBgMo2v5wNxXn"
+    "QXMeGQVW7gUAyKI2m6KDsJ8Au3++F5RZO+kKNQjQcLLWgjwUjBXLltFgWWMUUlviocBgNoxNGgMjSxiYAA7zgLFo2hgIENiDU8gQ"
+    "CzDOmViGFAsEuBcQSDCothhpJaDRA8E5fHqH2nTbYm5fHLo1V0u3B7DAuheoeScRYabjjjuzs17cHVaTrTXmK78m9swP34d9oK/d"
+    "feXSIH2PW/MXwPvxN/bJlxw8zlYAcEyeI6gNgA/O8P8neN8xe1IHP2gTzegjvhUDfuRygmwEs2GE4mkCDIAzm2R4yAuPsIdR9k8A"
+    "vMc+3L9+2UEjo4WP0FpgP19O0MzCsqxIoMsdDBvYcQyGmO0ZJRoYCKjLJWY0BAhYwGUBCgkh8MRdOKt+ruqMwAB2OcEX94U1TPbY"
+    "JP0PkyyAI1S6cSIAAAAASUVORK5CYII=")
+
+
+def default_skin():
+    """Стив: для пираток, аккаунтов без скина и пока скин грузится."""
+    return Image.open(io.BytesIO(base64.b64decode(STEVE_PNG))).convert("RGBA")
+
+
+def face_from_skin(skin):
+    face = skin.crop((8, 8, 16, 16))
+    hat = skin.crop((40, 8, 48, 16))
+    # у старых скинов 64x32 сплошной «шлем» игра не показывает
+    if skin.height > 32 or hat.getchannel("A").getextrema()[0] < 255:
+        face.alpha_composite(hat)
+    return face.resize((72, 72), Image.NEAREST)
+
+
+def rotate(x, y, z, yaw, pitch):
+    a, b = math.radians(yaw), math.radians(pitch)
+    y, z = y * math.cos(b) - z * math.sin(b), y * math.sin(b) + z * math.cos(b)
+    return x * math.cos(a) + z * math.sin(a), y, z * math.cos(a) - x * math.sin(a)
+
+
+# поза: часть тела -> (точка вращения, мах вперёд/назад, отвод в сторону), в градусах
+POSE = {
+    2: ((-5, 22, 0), -4, -3),  # руки свободно опущены, чуть в стороны
+    3: ((5, 22, 0), 3, 3),
+    4: ((-2, 12, 0), 0, -3),   # ноги слегка расставлены
+    5: ((2, 12, 0), -3, 3),
+}
+BODY_TURN = -12  # корпус чуть вполоборота
+
+
+def pose_point(x, y, z, pivot, swing, spread):
+    ox, oy, oz = pivot
+    x, y, z = rotate(x - ox, y - oy, z - oz, 0, swing)
+    c, s = math.cos(math.radians(spread)), math.sin(math.radians(spread))
+    return x * c - y * s + ox, x * s + y * c + oy, z + oz
+
+
+def render_player(skin, slim, head_yaw, head_pitch, body_yaw, scale):
+    a, new = (3 if slim else 4), skin.height >= 64
+    parts = (  # блок, развёртка, верхний слой; голова первой
+        ((-4, 24, -4, 8, 8, 8), (0, 0), (32, 0)),
+        ((-4, 12, -2, 8, 12, 4), (16, 16), (16, 32) if new else None),
+        ((-4 - a, 12, -2, a, 12, 4), (40, 16), (40, 32) if new else None),
+        ((4, 12, -2, a, 12, 4), (32, 48) if new else (40, 16), (48, 48) if new else None),
+        ((-4, 0, -2, 4, 12, 4), (0, 16), (0, 32) if new else None),
+        ((0, 0, -2, 4, 12, 4), (16, 48) if new else (0, 16), (0, 48) if new else None))
+    big = scale * 2
+    width, height = int(22 * big), int(37 * big)
+    pixels, drawn = skin.load(), []
+    for index, ((x, y, z, w, h, d), uv, over) in enumerate(parts):
+        def place(px, py, pz):
+            if index == 0:
+                px, py, pz = rotate(px, py - 24, pz, head_yaw, head_pitch)
+                py += 24
+            else:
+                if index in POSE:
+                    px, py, pz = pose_point(px, py, pz, *POSE[index])
+                px, py, pz = rotate(px, py, pz, body_yaw, 0)
+            return rotate(px, py - 16, pz, 0, 8)
+
+        polygons = []
+        for origin, grow in ((uv, 0), (over, 0.4)):
+            if origin is None:
+                continue
+            x0, x1, y0, y1, z0, z1 = x - grow, x + w + grow, y - grow, y + h + grow, z - grow, z + d + grow
+            dx, dy, dz = x1 - x0, y1 - y0, z1 - z0
+            faces = (((x0, y1, z1), (dx, 0, 0), (0, -dy, 0), (0, 0, 1)),
+                     ((x1, y1, z0), (-dx, 0, 0), (0, -dy, 0), (0, 0, -1)),
+                     ((x0, y1, z0), (0, 0, dz), (0, -dy, 0), (-1, 0, 0)),
+                     ((x1, y1, z1), (0, 0, -dz), (0, -dy, 0), (1, 0, 0)),
+                     ((x0, y1, z0), (dx, 0, 0), (0, 0, dz), (0, 1, 0)),
+                     ((x0, y0, z1), (dx, 0, 0), (0, 0, -dz), (0, -1, 0)))
+            for (o, u, v, n), (tu, tv, tw, th) in zip(faces, uv_faces(*origin, w, h, d)):
+                start = place(*o)
+                light = place(*(i + j for i, j in zip(o, n)))[2] - start[2]
+                if light <= 0:
+                    continue
+                du = [(i - j) / tw for i, j in zip(place(*(i + j for i, j in zip(o, u))), start)]
+                dv = [(i - j) / th for i, j in zip(place(*(i + j for i, j in zip(o, v))), start)]
+                shade = 0.65 + 0.35 * light
+                for i in range(tw):
+                    for j in range(th):
+                        color = pixels[tu + i, tv + j]
+                        if color[3] < 128:
+                            continue
+                        quad = [(width / 2 + (start[0] + du[0] * m + dv[0] * k) * big,
+                                 height / 2 - (start[1] + du[1] * m + dv[1] * k) * big)
+                                for m, k in ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1))]
+                        polygons.append((quad, tuple(int(c * shade) for c in color[:3]) + (255,)))
+        depth = 1000 if index == 0 else place(x + w / 2, y + h / 2, z + d / 2)[2]
+        drawn.append((depth, polygons))
+
+    img = Image.new("RGBA", (width, height))
+    pen = ImageDraw.Draw(img)
+    for _depth, polygons in sorted(drawn, key=lambda item: item[0]):
+        for quad, color in polygons:
+            pen.polygon(quad, fill=color)
+    return img.resize((width // 2, height // 2), Image.BOX)
+
+
+# откуда выглядывает наблюдатель: вкладка -> (край, место вдоль края 0..1, наклон)
+PEEKS = {
+    "packs": ("right", .32, 55),
+    "mods": ("bottom", .72, 0),
+    "shaders": ("left", .62, -55),
+    "news": ("top", .66, 180),
+    "settings": ("bottom", .22, -12),
+}
+
+
+def hero_image(w, h):
+    """Ночной блочный горизонт с логотипом."""
+    import random
+    rnd = random.Random(7)
+    sky = Image.new("RGB", (1, 2))
+    sky.putpixel((0, 0), (10, 8, 24))
+    sky.putpixel((0, 1), (58, 22, 112))
+    img = sky.resize((w, h), Image.BILINEAR)
+    d = ImageDraw.Draw(img)
+    for _ in range(w // 18):
+        x, y = rnd.randrange(w), rnd.randrange(max(1, h * 2 // 3))
+        d.rectangle((x, y, x + 1, y + 1), fill=(150, 125, 215))
+    step = max(18, w // 34)
+    for base, fill, top in ((0.30, (37, 19, 74), (83, 45, 150)), (0.15, (17, 12, 34), (145, 40, 255))):
+        level = int(h * base / step) + 1
+        for x in range(0, w, step):
+            level = min(max(level + rnd.choice((-1, 0, 0, 1)), 1), int(h * base / step) + 2)
+            y = h - level * step
+            d.rectangle((x, y, x + step - 1, h), fill=fill)
+            d.rectangle((x, y, x + step - 1, y + 3), fill=top)
+    logo = LOGO.convert("RGBA")
+    logo.thumbnail((int(w * .6), int(h * .78)), Image.LANCZOS)
+    pos = (max(0, (int(w * .68) - logo.width) // 2), max(0, (h - logo.height) // 2 - h // 20))
+    if logo.getchannel("A").getextrema()[0] < 255:
+        img.paste(logo, pos, logo)
+    else:  # у логотипа тёмный фон без прозрачности
+        box = pos + (pos[0] + logo.width, pos[1] + logo.height)
+        img.paste(ImageChops.lighter(img.crop(box), logo.convert("RGB")), pos)
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), 16, fill=255)
+    return Image.composite(img, Image.new("RGB", (w, h), BG), mask)
+
+
+def _linux_desktop_dir():
+    """Return the user's XDG Desktop folder (fallback: ~/Desktop)."""
+    try:
+        cfg = Path.home() / ".config" / "user-dirs.dirs"
+        for line in cfg.read_text("utf-8").splitlines():
+            if line.startswith("XDG_DESKTOP_DIR="):
+                raw = line.split("=", 1)[1].strip().strip('"').replace("$HOME", str(Path.home()))
+                path = Path(raw).expanduser()
+                if path.is_absolute():
+                    return path
+    except OSError:
+        pass
+    return Path.home() / "Desktop"
+
+
+def install_linux_shortcut(executable=None, icon_path=None):
+    """Install app-menu and desktop shortcuts on Linux so the launcher has its own icon."""
+    if not sys.platform.startswith("linux"):
+        return False
+    frozen = getattr(sys, "frozen", False)
+    if not frozen and executable is None:
+        return False
+    exe = Path(executable or sys.executable).resolve()
+    icon_src = Path(icon_path) if icon_path else GAME / "launcher.png"
+    if not exe.is_file() or not icon_src.is_file():
+        return False
+    try:
+        apps = Path.home() / ".local" / "share" / "applications"
+        icons = Path.home() / ".local" / "share" / "icons" / "hicolor" / "256x256" / "apps"
+        apps.mkdir(parents=True, exist_ok=True)
+        icons.mkdir(parents=True, exist_ok=True)
+        icon_dst = icons / "neon-launcher.png"
+        shutil.copyfile(icon_src, icon_dst)
+        entry = (
+            "[Desktop Entry]\n"
+            "Type=Application\n"
+            "Version=1.0\n"
+            "Name=Neon Industries Launcher\n"
+            "Comment=Лаунчер сервера NEON INDUSTRIES\n"
+            f'Exec="{exe}"\n'
+            f"Icon={icon_dst}\n"
+            "Terminal=false\n"
+            "Categories=Game;\n"
+            "StartupNotify=true\n"
+            "StartupWMClass=NeonLauncher\n"
+        )
+        desktop_file = _linux_desktop_dir() / "NeonLauncher.desktop"
+        for target in (apps / "neon-launcher.desktop", desktop_file):
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(entry, "utf-8")
+                target.chmod(0o755)
+            except OSError:
+                pass
+        # GNOME/Nautilus needs the trusted flag before launching a desktop shortcut.
+        for cmd in (["gio", "set", str(desktop_file), "metadata::trusted", "true"],
+                    ["update-desktop-database", str(apps)]):
+            try:
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=5, check=False)
+            except Exception:
+                pass
+        return True
+    except OSError:
+        return False
 
 
 if TkinterDnD is not None:
@@ -3191,12 +3883,14 @@ class LauncherApp(_AppBase):
         self.placeholder = self._ctk_icon(Image.new("RGBA", (8, 8), "#505050"), 48)
         self.selected = None
         self.search_id = 0
+        self.skins = {}
+        self._skin_job = None
 
         self.last_results = []
         self._build_sidebar()
         self._build_content()
         if TkinterDnD is not None:
-            for widget in (self, self.pack_list, self.catalog_results):
+            for widget in (self, self.pack_list, self.catalog_results, self.mods_list, self.mod_results):
                 try:
                     widget.drop_target_register(DND_FILES)
                     widget.dnd_bind("<<Drop>>", self._on_drop)
@@ -3206,6 +3900,7 @@ class LauncherApp(_AppBase):
         self.after(300, self.catalog_search)
         self.after(400, self.load_news)
         self.after(500, self.check_update)
+        self.after(1200, self.prefetch_optional_mods)
 
     def _set_window_icon(self):
         size = max(LOGO.size)
@@ -3213,39 +3908,57 @@ class LauncherApp(_AppBase):
         square.paste(LOGO, ((size - LOGO.width) // 2, (size - LOGO.height) // 2))
         try:
             GAME.mkdir(parents=True, exist_ok=True)
+            icon_png = GAME / "launcher.png"
+            square.save(icon_png, format="PNG")
             icon = GAME / "launcher.ico"
-            square.save(icon, sizes=[(16, 16), (32, 32), (48, 48), (256, 256)])
-            self.iconbitmap(str(icon))
-        except Exception:  # .ico работает только в Windows
+            square.save(icon, sizes=[(16, 16), (24, 24), (32, 32), (48, 48),
+                                     (64, 64), (128, 128), (256, 256)])
+            self._icon_photo = ImageTk.PhotoImage(square.resize((256, 256), Image.LANCZOS))
+            self.iconphoto(True, self._icon_photo)
+            if os.name == "nt":
+                self.iconbitmap(str(icon))
+            if sys.platform.startswith("linux") and getattr(sys, "frozen", False):
+                install_linux_shortcut(icon_path=icon_png)
+        except Exception:
             try:
-                self._icon_photo = ImageTk.PhotoImage(square.resize((64, 64)))
+                self._icon_photo = ImageTk.PhotoImage(square.resize((256, 256), Image.LANCZOS))
                 self.iconphoto(True, self._icon_photo)
             except Exception:
                 pass
 
     # ---------- UI ----------
     def _build_sidebar(self):
-        sidebar = ctk.CTkFrame(self, width=190, corner_radius=0, fg_color=SIDEBAR)
+        sidebar = ctk.CTkFrame(self, width=208, corner_radius=0, fg_color=SIDEBAR)
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
+        ctk.CTkLabel(sidebar, text="Neon Industries", text_color=TEXT,
+                     font=ctk.CTkFont(size=18, weight="bold")).pack(anchor="w", padx=22, pady=(24, 18))
 
-        ctk.CTkFrame(sidebar, height=20, fg_color="transparent").pack()
+        account = ctk.CTkFrame(sidebar, fg_color=CARD, corner_radius=10)
+        account.pack(side="bottom", fill="x", padx=12, pady=14)
+        self.face_label = ctk.CTkLabel(account, text="")
+        self.face_label.pack(side="left", padx=(10, 8), pady=10)
+        info = ctk.CTkFrame(account, fg_color="transparent")
+        info.pack(side="left")
+        self.account_name = ctk.CTkLabel(info, text="", height=18, text_color=TEXT,
+                                         font=ctk.CTkFont(size=13, weight="bold"))
+        self.account_name.pack(anchor="w")
+        ctk.CTkLabel(info, text="Локальный вход", height=16, text_color=MUTED,
+                     font=ctk.CTkFont(size=11)).pack(anchor="w")
 
-        self.nav_buttons = {}
-        for key, label in (("play", "Играть"), ("packs", "Ресурспаки"), ("mods", "Моды"), ("shaders", "Шейдеры"),
-                           ("news", "Новости"), ("settings", "Настройки")):
+        self.nav_buttons, self.nav_icons = {}, {}
+        items = (("play", "Играть"), ("packs", "Ресурспаки"), ("mods", "Моды"),
+                 ("shaders", "Шейдеры"), ("news", "Новости"), ("settings", "Настройки"))
+        for number, (key, label) in enumerate(items, 1):
+            self.nav_icons[key] = (line_icon(key, MUTED), line_icon(key, "#b877ff"))
             btn = ctk.CTkButton(
-                sidebar, text=label, anchor="w", width=158, height=46,
-                corner_radius=3, border_spacing=10,
-                font=ctk.CTkFont(size=14, weight="bold"),
+                sidebar, text="  " + label, image=self.nav_icons[key][0], anchor="w", height=42,
+                corner_radius=10, border_spacing=10, font=ctk.CTkFont(size=14, weight="bold"),
                 fg_color="transparent", hover_color=CARD2, text_color=MUTED,
-                command=lambda k=key: self.show_page(k),
-            )
-            btn.pack(anchor="w", padx=16, pady=4)
+                command=lambda k=key: self.show_page(k))
+            btn.pack(fill="x", padx=12, pady=2)
             self.nav_buttons[key] = btn
-
-        ctk.CTkLabel(sidebar, text="Локальный вход по нику",
-                     font=ctk.CTkFont(size=11), text_color=MUTED).pack(side="bottom", anchor="w", padx=24, pady=22)
+            self.bind(f"<Control-Key-{number}>", lambda _e, k=key: self.show_page(k))
 
     def _build_content(self):
         content = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
@@ -3266,46 +3979,227 @@ class LauncherApp(_AppBase):
         self._build_shaders_page(self.pages["shaders"])
         self._build_news_page(self.pages["news"])
 
+        self.peek = Canvas(content, bg=BG, highlightthickness=0, bd=0)
+        self._peek_key = None
+
     def _build_play_page(self, page):
-        dock = ctk.CTkFrame(page, fg_color=CARD, corner_radius=3)
+        dock = ctk.CTkFrame(page, fg_color=CARD, corner_radius=16)
         dock.pack(side="bottom", fill="x", pady=(14, 0))
         dock.grid_columnconfigure(0, weight=1)
 
-        ctk.CTkLabel(dock, text="Ник в игре", font=ctk.CTkFont(size=13),
-                     text_color=MUTED).grid(row=0, column=0, sticky="w", padx=20, pady=(14, 4))
+        self.nick_hint = ctk.CTkLabel(dock, text="Ник в игре", text_color=MUTED,
+                                      font=ctk.CTkFont(size=13))
+        self.nick_hint.grid(row=0, column=0, sticky="w", padx=20, pady=(12, 2))
+        self.ram_chip = ctk.CTkButton(
+            dock, text="", width=220, height=26, corner_radius=8, fg_color="transparent",
+            hover_color=CARD2, text_color=MUTED, command=lambda: self.show_page("settings"))
+        self.ram_chip.grid(row=0, column=1, padx=(0, 20), pady=(12, 2))
         self.nick_entry = ctk.CTkEntry(
-            dock, height=56, corner_radius=3, placeholder_text="Steve",
+            dock, height=58, corner_radius=10, placeholder_text="Например, Steve",
             font=ctk.CTkFont(size=18), fg_color=BG, border_color=BORDER,
-            border_width=1, text_color=TEXT,
-        )
+            border_width=2, text_color=TEXT)
         self.nick_entry.grid(row=1, column=0, sticky="ew", padx=(20, 12))
         self.nick_entry.insert(0, self.settings_data["nick"])
         self.nick_entry.bind("<Return>", lambda _e: self.start())
-
+        self.nick_entry.bind("<KeyRelease>", lambda _e: self._on_nick())
         self.play_button = ctk.CTkButton(
-            dock, text="Играть", width=220, height=56, corner_radius=3,
-            font=ctk.CTkFont(size=20, weight="bold"),
-            fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="#ffffff",
-            command=self.start,
-        )
+            dock, text="Играть", image=line_icon("play", "#ffffff"), width=220, height=58,
+            corner_radius=10, font=ctk.CTkFont(size=20, weight="bold"), fg_color=ACCENT,
+            hover_color=ACCENT_HOVER, text_color="#ffffff", command=self.start)
         self.play_button.grid(row=1, column=1, padx=(0, 20))
 
-        self.progress = ctk.CTkProgressBar(dock, height=6, corner_radius=3,
-                                           fg_color=CARD2, progress_color=ACCENT)
+        self.progress = ctk.CTkProgressBar(dock, height=8, fg_color=CARD2, progress_color=ACCENT)
         self.progress.grid(row=2, column=0, columnspan=2, sticky="ew", padx=20, pady=(16, 0))
         self.progress.set(0)
-
-        self.status_label = ctk.CTkLabel(dock, text="Готов", font=ctk.CTkFont(size=13),
-                                         text_color=MUTED, anchor="w", justify="left", wraplength=580)
+        self.status_label = ctk.CTkLabel(
+            dock, text="Введите ник и нажмите «Играть»", font=ctk.CTkFont(size=13),
+            text_color=MUTED, anchor="w", justify="left", wraplength=580)
         self.status_label.grid(row=3, column=0, columnspan=2, sticky="ew", padx=20, pady=(6, 10))
-        self.log_button = ctk.CTkButton(dock, text="Скопировать лог", height=30, corner_radius=3,
+        self.log_button = ctk.CTkButton(dock, text="Скопировать лог", height=30, corner_radius=8,
                                         fg_color=CARD2, hover_color=BORDER, command=self.copy_log)
 
-        logo = ctk.CTkImage(light_image=LOGO, dark_image=LOGO, size=(365, 380))
-        ctk.CTkLabel(page, text="", image=logo).pack(expand=True)
-        loader_name = "NeoForge" if LOADER == "neoforge" else (LOADER or "Vanilla").capitalize()
-        ctk.CTkLabel(page, text=f"Minecraft {MC_VERSION}, {loader_name}", text_color=MUTED,
-                     font=ctk.CTkFont(size=13)).pack()
+        loader = {"fabric": "Fabric", "quilt": "Quilt", "forge": "Forge",
+                  "neoforge": "NeoForge", None: "Vanilla"}.get(LOADER, LOADER)
+        canvas = self.hero_canvas = Canvas(page, bg=BG, highlightthickness=0, bd=0, height=1)
+        self._look = [0.0, 0.0]  # текущий поворот головы: вбок, вверх-вниз
+        self._look_speed = [0.0, 0.0]
+        self._look_time = time.perf_counter()
+        canvas.pack(fill="both", expand=True)
+        pending = [None]
+
+        def draw():
+            w, h = canvas.winfo_width(), canvas.winfo_height()
+            if w < 50 or h < 50:
+                return
+            self._hero = ImageTk.PhotoImage(hero_image(w, h))
+            canvas.delete("all")
+            self._player_dirty = True
+            canvas.create_image(0, 0, image=self._hero, anchor="nw")
+            canvas.create_text(20, 18, text=f"Minecraft {MC_VERSION}, {loader}", anchor="nw",
+                               fill=TEXT, font=("Segoe UI", 12, "bold"))
+
+        def resized(_event):
+            if pending[0]:
+                self.after_cancel(pending[0])
+            pending[0] = self.after(60, draw)
+
+        canvas.bind("<Configure>", resized)
+        self._on_nick()
+        self.after(150, self._animate)
+
+    def _on_nick(self):
+        name = self.nick_entry.get().strip()
+        ok = not name or bool(NICK_RE.match(name))
+        self.nick_entry.configure(border_color=BORDER if ok else DANGER)
+        self.nick_hint.configure(
+            text="Ник в игре" if ok else "3–16 символов: латиница, цифры и _",
+            text_color=MUTED if ok else DANGER)
+        self.account_name.configure(text=name[:16] or "Без ника")
+        self._show_face(name)
+        if self._skin_job:
+            self.after_cancel(self._skin_job)
+            self._skin_job = None
+        if name and ok and name.lower() not in self.skins:
+            self._skin_job = self.after(700, lambda: self._load_skin(name))
+
+    def _show_face(self, name):
+        found = self.skins.get(name.lower())
+        self.player_skin = found or (default_skin(), False)
+        face = face_from_skin(self.player_skin[0])
+        self.face_label.configure(image=ctk.CTkImage(light_image=face, dark_image=face, size=(36, 36)))
+        self._player_dirty = True
+
+    def _follow(self, target, dt):
+        # пружина без отскока: голова мягко разгоняется и мягко останавливается
+        stiffness = 12
+        decay = math.exp(-stiffness * dt)
+        moving = False
+        for i in (0, 1):
+            offset = self._look[i] - target[i]
+            speed = self._look_speed[i]
+            if abs(offset) < .1 and abs(speed) < 1:
+                self._look_speed[i] = 0.0
+                continue
+            push = (speed + stiffness * offset) * dt
+            self._look_speed[i] = (speed - stiffness * push) * decay
+            self._look[i] = target[i] + (offset + push) * decay
+            moving = True
+        return moving
+
+    def _hide_peek(self):
+        """Clear and unmap the peek canvas; an empty BG frame prevents ghost pixels on macOS."""
+        if self._peek_key is not None or self.peek.winfo_ismapped():
+            self.peek.delete("all")
+            self.peek.update_idletasks()
+            self.peek.place_forget()
+        self._peek_key = None
+
+    def _animate(self):
+        started = time.perf_counter()
+        try:
+            if self.state() != "iconic":
+                if self.current_page == "play":
+                    self._hide_peek()
+                    self._player_frame()
+                else:
+                    self._peek_frame()
+        finally:
+            spent = int((time.perf_counter() - started) * 1000)
+            self.after(max(5, 16 - spent), self._animate)  # до 60 кадров в секунду
+
+    def _player_frame(self):
+        now = time.perf_counter()
+        dt, self._look_time = min(now - self._look_time, .05), now
+        canvas = self.hero_canvas
+        w, h = canvas.winfo_width(), canvas.winfo_height()
+        if w < 50 or h < 50:
+            return
+        scale = max(1, min(h * .9 / 37, w * .28 / 20))
+        cx, cy = w * .83, h - 19 * scale - 4
+        dx = self.winfo_pointerx() - (canvas.winfo_rootx() + cx)
+        dy = self.winfo_pointery() - (canvas.winfo_rooty() + cy - 12 * scale)
+        target = (max(-35, min(35, math.degrees(math.atan(dx / 300)) * .5)),
+                  max(-15, min(15, math.degrees(math.atan(dy / 300)) * .3)))
+        moving = self._follow(target, dt)
+        if not moving and not self._player_dirty:
+            return
+        self._player_dirty = False
+        image = render_player(*self.player_skin, self._look[0], self._look[1], BODY_TURN, scale)
+        self._player_photo = ImageTk.PhotoImage(image)
+        if canvas.find_withtag("skin"):  # меняем картинку на месте, без мигания
+            canvas.coords("skin", cx, cy)
+            canvas.itemconfigure("skin", image=self._player_photo)
+            return
+        feet = cy + 16 * scale
+        canvas.create_oval(cx - 9 * scale, feet - 2 * scale, cx + 9 * scale, feet + 2 * scale,
+                           fill="#09060f", outline="", tags="shadow")
+        canvas.create_image(cx, cy, image=self._player_photo, tags="skin")
+
+    def _peek_frame(self):
+        """Маленький персонаж выглядывает из пустого поля у края вкладки."""
+        now = time.perf_counter()
+        dt, self._look_time = min(now - self._look_time, .05), now
+        if self.current_page not in PEEKS:
+            self._hide_peek()
+            return
+        page = self.pages[self.current_page]
+        content = page.master
+        width, height = content.winfo_width(), content.winfo_height()
+        margin_x, margin_y = page.winfo_x(), page.winfo_y()  # поля вокруг вкладки
+        if width < 100 or margin_x < 10 or margin_y < 10:
+            self._hide_peek()  # не оставляем персонажа с прошлой вкладки
+            return
+        edge, along, angle = PEEKS[self.current_page]
+        side = edge in ("left", "right")
+        unit = (margin_x if side else margin_y) / (7 if side else 6)  # пиксель скина
+        if side:
+            w, h = margin_x, int(unit * 16)
+            x, y = (0 if edge == "left" else width - w), int((height - h) * along)
+            head = (w * (.4 if edge == "left" else .6), h * .4)
+        else:
+            w, h = int(unit * 16), margin_y
+            x, y = int((width - w) * along), (0 if edge == "top" else height - h)
+            head = (w / 2, unit * 2 if edge == "top" else h - unit * 2)
+
+        # мышка относительно головы с учётом её наклона
+        dx = self.winfo_pointerx() - (content.winfo_rootx() + x + head[0])
+        dy = self.winfo_pointery() - (content.winfo_rooty() + y + head[1])
+        a = math.radians(angle)
+        dx, dy = dx * math.cos(a) - dy * math.sin(a), dx * math.sin(a) + dy * math.cos(a)
+        moving = self._follow((max(-30, min(30, math.degrees(math.atan(dx / 300)) * .5)),
+                               max(-15, min(15, math.degrees(math.atan(dy / 300)) * .3))), dt)
+        key = (self.current_page, x, y, w, h, id(self.player_skin[0]))
+        if not moving and key == self._peek_key:
+            return
+        new_place = key != self._peek_key
+        self._peek_key = key
+
+        body = render_player(*self.player_skin, self._look[0], self._look[1], 0, unit)
+        cx, cy, r = 11 * unit, 6.5 * unit, int(10 * unit)  # центр головы на картинке
+        part = body.crop((int(cx) - r, int(cy) - r, int(cx) + r, int(cy) + r))
+        part = part.rotate(angle, resample=Image.BICUBIC)
+        frame = Image.new("RGBA", (w, h), BG)
+        frame.paste(part, (int(head[0]) - r, int(head[1]) - r), part)
+        self._peek_photo = ImageTk.PhotoImage(frame)
+        if new_place:
+            self.peek.delete("all")
+            self.peek.create_image(0, 0, image=self._peek_photo, anchor="nw", tags="skin")
+            self.peek.place(x=x, y=y, width=w, height=h)
+            Misc.tkraise(self.peek)  # поверх вкладки
+        else:
+            self.peek.itemconfigure("skin", image=self._peek_photo)
+
+    def _load_skin(self, name):
+        self._skin_job = None
+
+        def done(face, error):
+            if error:  # нет сети: попробуем снова при следующем вводе
+                return
+            self.skins[name.lower()] = face
+            if self.nick_entry.get().strip().lower() == name.lower():
+                self._show_face(name)
+
+        self._background(lambda: fetch_skin(name), done)
 
     def _build_packs_page(self, page):
         ctk.CTkLabel(page, text="Ресурспаки", font=ctk.CTkFont(size=26, weight="bold"),
@@ -3313,7 +4207,7 @@ class LauncherApp(_AppBase):
         ctk.CTkFrame(page, height=14, fg_color="transparent").pack()
 
         self.pack_tabs = ctk.CTkTabview(
-            page, fg_color=CARD, corner_radius=3,
+            page, fg_color=CARD, corner_radius=10,
             segmented_button_fg_color=CARD2, segmented_button_selected_color="#7c16e8",
             segmented_button_selected_hover_color="#6a10c9",
             segmented_button_unselected_color=CARD2,
@@ -3327,7 +4221,7 @@ class LauncherApp(_AppBase):
         self.refresh_packs()
 
     def _build_catalog_tab(self, tab):
-        style = dict(height=36, corner_radius=3)
+        style = dict(height=36, corner_radius=10)
         menu = dict(style, fg_color=CARD2, button_color=CARD2, button_hover_color=BORDER)
         top = ctk.CTkFrame(tab, fg_color="transparent")
         top.pack(fill="x", padx=8, pady=(6, 0))
@@ -3350,7 +4244,7 @@ class LauncherApp(_AppBase):
         body.pack(fill="both", expand=True, padx=4, pady=(0, 6))
         body.grid_rowconfigure(0, weight=1)
         body.grid_columnconfigure(0, weight=1)
-        self.catalog_results = ctk.CTkScrollableFrame(body, fg_color=BG, corner_radius=3, height=200)
+        self.catalog_results = ctk.CTkScrollableFrame(body, fg_color=BG, corner_radius=10, height=200)
         self.catalog_results.grid(row=0, column=0, sticky="nsew")
 
         side = ctk.CTkFrame(body, width=250, fg_color="transparent")
@@ -3368,7 +4262,7 @@ class LauncherApp(_AppBase):
                                            dynamic_resizing=False, **menu)
         self.file_menu.pack(side="bottom", fill="x", pady=6)
         self.detail_text = ctk.CTkTextbox(side, height=60, wrap="word", fg_color=BG,
-                                          corner_radius=3, state="disabled")
+                                          corner_radius=10, state="disabled")
         self.detail_text.pack(fill="both", expand=True, pady=(4, 0))
         self._catalog_buttons = [(self.dl_button, "Скачать")]
 
@@ -3378,14 +4272,14 @@ class LauncherApp(_AppBase):
         url_row = ctk.CTkFrame(tab, fg_color="transparent")
         url_row.pack(fill="x", padx=18, pady=(0, 12))
         self.pack_url_entry = ctk.CTkEntry(
-            url_row, height=42, corner_radius=3, placeholder_text="https://example.com/pack.zip",
+            url_row, height=42, corner_radius=10, placeholder_text="https://example.com/pack.zip",
             font=ctk.CTkFont(size=14), fg_color=CARD2, border_color=BORDER,
             border_width=1, text_color=TEXT,
         )
         self.pack_url_entry.pack(side="left", fill="x", expand=True)
         self.pack_url_entry.bind("<Return>", lambda _e: self.download_pack())
         self.pack_download_button = ctk.CTkButton(
-            url_row, text="Скачать", width=120, height=42, corner_radius=3,
+            url_row, text="Скачать", width=120, height=42, corner_radius=10,
             font=ctk.CTkFont(size=14, weight="bold"),
             fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color="#ffffff",
             command=self.download_pack,
@@ -3402,7 +4296,7 @@ class LauncherApp(_AppBase):
         self.pack_count_label = ctk.CTkLabel(list_header, text="", font=ctk.CTkFont(size=12),
                                              text_color=MUTED)
         self.pack_count_label.pack(side="left")
-        ctk.CTkButton(list_header, text="+ Добавить файлы", width=130, height=30, corner_radius=3,
+        ctk.CTkButton(list_header, text="+ Добавить файлы", width=130, height=30, corner_radius=10,
                       font=ctk.CTkFont(size=12, weight="bold"),
                       fg_color=CARD2, hover_color=BORDER, text_color=TEXT,
                       command=self.pick_local_files).pack(side="right")
@@ -3440,7 +4334,7 @@ class LauncherApp(_AppBase):
             kind = "папка" if path.is_dir() else "zip"
             ctk.CTkLabel(info, text=f"{size_text}, {kind}", font=ctk.CTkFont(size=11),
                          text_color=MUTED, anchor="w").pack(anchor="w")
-            ctk.CTkButton(row, text="Удалить", width=84, height=32, corner_radius=3,
+            ctk.CTkButton(row, text="Удалить", width=84, height=32, corner_radius=10,
                           font=ctk.CTkFont(size=12, weight="bold"),
                           fg_color=CARD2, hover_color="#3a2530", text_color=DANGER,
                           command=lambda p=path: self.delete_pack(p)).pack(side="right", padx=(8, 0))
@@ -3599,7 +4493,7 @@ class LauncherApp(_AppBase):
             if offset + len(items) < total and items:
                 self.more_button = ctk.CTkButton(
                     self.catalog_results, text="Показать ещё", fg_color=CARD2, hover_color=BORDER,
-                    corner_radius=3, command=lambda: self.catalog_search(offset + CATALOG_LIMIT))
+                    corner_radius=10, command=lambda: self.catalog_search(offset + CATALOG_LIMIT))
                 self.more_button.pack(pady=8)
         self._background(lambda: search_modrinth(query, sort, offset), done)
 
@@ -3615,7 +4509,7 @@ class LauncherApp(_AppBase):
         row = ctk.CTkButton(
             self.catalog_results, image=self.placeholder, compound="left", anchor="w",
             text=f"{short(item['title'], 34)}\n{short(item['desc'], 44)}",
-            height=60, corner_radius=3, fg_color="transparent", hover_color=CARD2,
+            height=60, corner_radius=10, fg_color="transparent", hover_color=CARD2,
             command=lambda: self.select_pack(item))
         row.pack(fill="x", pady=1)
         self._set_icon(item["icon"], row, 48)
@@ -3655,7 +4549,26 @@ class LauncherApp(_AppBase):
     def download_selected(self):
         file_info = self.files.get(self.file_menu.get())
         if file_info:
-            self.version_download(file_info, self.dl_button)
+            self._download_catalog_pack(file_info, self.dl_button)
+
+    def _download_catalog_pack(self, file_info, button):
+        if self.pack_busy or self.busy:
+            self._catalog_log("Дождись окончания загрузки или запуска игры", error=True)
+            return
+        self.pack_busy = True
+        button.configure(state="disabled", text="Скачиваю...")
+        self._catalog_log(f"Скачиваю {file_info['filename']}...")
+
+        def done(name, error):
+            self.pack_busy = False
+            button.configure(state="normal" if self.files else "disabled", text="Скачать")
+            if error:
+                self._catalog_log(f"Ошибка: {error}", error=True)
+            else:
+                self._catalog_log(f"Скачано: {name}")
+                self.refresh_packs()
+        self._background(lambda: self._stream_to_file(
+            file_info["url"], file_info["filename"], lambda _t: None, "resourcepacks"), done)
 
     # ---------- local files (drag & drop / picker) ----------
     def _on_drop(self, event):
@@ -3663,7 +4576,10 @@ class LauncherApp(_AppBase):
             paths = list(self.tk.splitlist(event.data))
         except Exception:
             paths = [event.data]
-        self.add_local_packs(paths)
+        if self.current_page == "mods":
+            self.add_local_mods(paths)
+        else:
+            self.add_local_packs(paths)
         return getattr(event, "action", "copy")
 
     def pick_local_files(self):
@@ -3704,7 +4620,7 @@ class LauncherApp(_AppBase):
                      text_color=TEXT).pack(anchor="w")
         ctk.CTkFrame(page, height=14, fg_color="transparent").pack()
 
-        card = ctk.CTkFrame(page, fg_color=CARD, corner_radius=3)
+        card = ctk.CTkFrame(page, fg_color=CARD, corner_radius=10)
         card.pack(fill="x")
 
         # RAM
@@ -3764,7 +4680,7 @@ class LauncherApp(_AppBase):
         save_row = ctk.CTkFrame(page, fg_color="transparent")
         save_row.pack(fill="x", pady=(18, 0))
         self.save_button = ctk.CTkButton(
-            save_row, text="Сохранить настройки", height=42, width=210, corner_radius=3,
+            save_row, text="Сохранить настройки", height=42, width=210, corner_radius=10,
             font=ctk.CTkFont(size=14, weight="bold"),
             fg_color=CARD2, hover_color=BORDER, text_color=TEXT,
             command=self.save_clicked,
@@ -3788,37 +4704,474 @@ class LauncherApp(_AppBase):
 
     # ---------- дополнительные разделы ----------
     def _button(self, parent, text, command):
-        return ctk.CTkButton(parent, text=text, command=command, height=36, corner_radius=3,
+        return ctk.CTkButton(parent, text=text, command=command, height=36, corner_radius=10,
                              fg_color=CARD2, hover_color=BORDER)
 
     def _title(self, page, text):
         ctk.CTkLabel(page, text=text, font=ctk.CTkFont(size=26, weight="bold")).pack(anchor="w", pady=(0, 10))
 
     def _build_mods_page(self, page):
-        self._title(page, "Дополнительные моды")
+        self.mod_selected = None
+        self.mod_item = None
+        self.mod_versions = {}
+        self.mod_latest_label = None
+        self.mod_search_id = 0
+        self.mod_busy = False
+        self.mods_prefetch_busy = False
+        self._title(page, "Моды")
+        notice = ctk.CTkFrame(page, fg_color=CARD, corner_radius=10)
+        notice.pack(fill="x", pady=(0, 10))
+        ctk.CTkLabel(
+            notice,
+            text=("Моды могут быть запрещены на сервере — правила смотри на сайте во вкладке «Правила». "
+                  "Пока запрещены любые миникарты и читерские моды: лаунчер не даст их поставить."),
+            font=ctk.CTkFont(size=12), text_color=MUTED, anchor="w", justify="left",
+            wraplength=500).pack(side="left", fill="x", expand=True, padx=(16, 8), pady=10)
+        ctk.CTkButton(
+            notice, text="Правила на сайте", width=130, height=30, corner_radius=10,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=CARD2, hover_color=BORDER, text_color=TEXT,
+            command=lambda: webbrowser.open(SITE_RULES_URL)).pack(side="right", padx=(0, 12), pady=10)
+
+        self.mod_tabs = ctk.CTkTabview(
+            page, fg_color=CARD, corner_radius=10,
+            segmented_button_fg_color=CARD2, segmented_button_selected_color=ACCENT,
+            segmented_button_selected_hover_color=ACCENT_HOVER,
+            segmented_button_unselected_color=CARD2,
+            segmented_button_unselected_hover_color=BORDER,
+            segmented_button_font=ctk.CTkFont(size=13, weight="bold"), text_color=TEXT,
+        )
+        self.mod_tabs.pack(fill="both", expand=True)
+        self._build_mod_catalog_tab(self.mod_tabs.add("Каталог Modrinth"))
+        self._build_mod_allowed_tab(self.mod_tabs.add("Разрешённые"))
+        self._build_mod_custom_tab(self.mod_tabs.add("Свои моды"))
+        self.after(700, self.search_mods)
+
+    def _build_mod_allowed_tab(self, tab):
+        ctk.CTkLabel(tab, text="Разрешённые моды", font=ctk.CTkFont(size=15, weight="bold"),
+                     text_color=TEXT).pack(anchor="w", padx=18, pady=(14, 4))
         self.mod_switches = {}
         for slug, label in OPTIONAL_MODS.items():
-            switch = ctk.CTkSwitch(page, text=label, progress_color=ACCENT, command=self._mods_changed)
-            switch.pack(anchor="w", pady=8)
+            switch = ctk.CTkSwitch(tab, text=label, progress_color=ACCENT, command=self._mods_changed)
+            switch.pack(anchor="w", padx=18, pady=5)
             if slug in self.settings_data["optional"]:
                 switch.select()
             self.mod_switches[slug] = switch
-        ctk.CTkLabel(page, text="Изменения применятся при следующем запуске", text_color=MUTED).pack(anchor="w", pady=10)
+        ctk.CTkLabel(
+            tab,
+            text=("При первом запуске лаунчер сам скачивает все нужные для Fabric клиентские моды "
+                  "и их зависимости. Эти моды ставятся и обновляются при запуске, "
+                  "изменения применятся при следующем запуске."),
+            font=ctk.CTkFont(size=12), text_color=MUTED, anchor="w", justify="left",
+            wraplength=600).pack(fill="x", padx=18, pady=(6, 12))
+
+    def prefetch_optional_mods(self):
+        """Download enabled Fabric mods and dependencies on first entry (without pressing Play)."""
+        if self.mods_prefetch_busy or self.busy:
+            return
+        enabled = [m for m in self.settings_data.get("optional", []) if m in OPTIONAL_MODS]
+        if not enabled:
+            return
+        try:
+            names = json.loads(OPTIONAL_FILE.read_text("utf-8")) if OPTIONAL_FILE.exists() else []
+        except (ValueError, OSError):
+            names = []
+        if isinstance(names, list) and names and all((MODS_DIR / str(n)).is_file() for n in names):
+            installed_ids = set()
+            for jar in MODS_DIR.glob("*.jar"):
+                installed_ids |= jar_mod_ids(jar)
+            if all(slug in installed_ids for slug in enabled):
+                return
+        self.mods_prefetch_busy = True
+
+        def log(text):
+            self.after(0, lambda t=text: self.mods_status.configure(text=t, text_color=MUTED))
+
+        def work():
+            apply_optional(enabled, log)
+            return True
+
+        def done(_result, error):
+            self.mods_prefetch_busy = False
+            if error:
+                self.mods_status.configure(text=f"Моды не скачаны: {error}", text_color=DANGER)
+            else:
+                self.mods_status.configure(
+                    text="Нужные для Fabric моды и зависимости скачаны; они включены во вкладке «Разрешённые».",
+                    text_color=MUTED)
+            self.refresh_mods()
+        self._background(work, done)
+
+    def _build_mod_custom_tab(self, tab):
+        header = ctk.CTkFrame(tab, fg_color="transparent")
+        header.pack(fill="x", padx=18, pady=(12, 0))
+        ctk.CTkLabel(header, text="Свои моды", font=ctk.CTkFont(size=15, weight="bold"),
+                     text_color=TEXT).pack(side="left")
+        ctk.CTkButton(header, text="+ Добавить мод", width=130, height=30, corner_radius=10,
+                      font=ctk.CTkFont(size=12, weight="bold"),
+                      fg_color=CARD2, hover_color=BORDER, text_color=TEXT,
+                      command=self.pick_local_mod).pack(side="right")
+        self.mods_status = ctk.CTkLabel(
+            tab,
+            text=("Перетащи .jar в окно лаунчера или поставь мод из каталога Modrinth. "
+                  "Миникарты и читерские моды запрещены и не добавятся."),
+            font=ctk.CTkFont(size=12), text_color=MUTED, anchor="w", justify="left", wraplength=620)
+        self.mods_status.pack(fill="x", padx=18, pady=(4, 0))
+        self.mods_list = ctk.CTkScrollableFrame(
+            tab, fg_color="transparent", height=120,
+            scrollbar_button_color=CARD2, scrollbar_button_hover_color=BORDER)
+        self.mods_list.pack(fill="both", expand=True, padx=4, pady=(2, 8))
+        self.refresh_mods()
+
+    def _build_mod_catalog_tab(self, tab):
+        style = dict(height=36, corner_radius=10)
+        menu = dict(style, fg_color=CARD2, button_color=CARD2, button_hover_color=BORDER)
+        top = ctk.CTkFrame(tab, fg_color="transparent")
+        top.pack(fill="x", padx=8, pady=(6, 0))
+        self.mod_entry = ctk.CTkEntry(top, placeholder_text=f"Поиск модов на Modrinth (Fabric {MC_VERSION})",
+                                      fg_color=BG, border_color=BORDER, **style)
+        self.mod_entry.pack(side="left", fill="x", expand=True)
+        self.mod_entry.bind("<Return>", lambda _e: self.search_mods())
+        self.mod_sort = ctk.CTkOptionMenu(top, width=160, values=list(SORTS),
+                                          command=lambda _v: self.search_mods(), **menu)
+        self.mod_sort.pack(side="left", padx=6)
+        self._button(top, "Найти", self.search_mods).pack(side="left")
+        self.mod_catalog_status = ctk.CTkLabel(
+            tab, text="Моды с Modrinth ставятся в папку mods. Ставь только то, что разрешено на сервере.",
+            height=22, text_color=MUTED, anchor="w")
+        self.mod_catalog_status.pack(fill="x", padx=10)
+
+        body = ctk.CTkFrame(tab, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=4, pady=(0, 6))
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(0, weight=1)
+        self.mod_results = ctk.CTkScrollableFrame(body, fg_color=BG, corner_radius=10, height=200)
+        self.mod_results.grid(row=0, column=0, sticky="nsew")
+        side = ctk.CTkFrame(body, width=250, fg_color="transparent")
+        side.grid(row=0, column=1, sticky="ns", padx=(8, 4))
+        side.pack_propagate(False)
+        self.mod_icon = ctk.CTkLabel(side, text="", image=self.placeholder)
+        self.mod_icon.pack(anchor="w")
+        self.mod_title = ctk.CTkLabel(side, text="Выберите мод", anchor="w", justify="left",
+                                      wraplength=240, font=ctk.CTkFont(size=16, weight="bold"))
+        self.mod_title.pack(fill="x", pady=(6, 0))
+        actions = ctk.CTkFrame(side, fg_color="transparent")
+        actions.pack(side="bottom", fill="x")
+        actions.grid_columnconfigure(0, weight=1)
+        self.mod_installed = ctk.CTkLabel(actions, text="", anchor="w", justify="left",
+                                          font=ctk.CTkFont(size=12), text_color=MUTED,
+                                          wraplength=240)
+        self.mod_installed.grid(row=0, column=0, sticky="ew")
+        self.mod_version = ctk.CTkOptionMenu(actions, values=["Версия"], state="disabled",
+                                             dynamic_resizing=False,
+                                             command=lambda _v: self._mod_refresh_controls(), **menu)
+        self.mod_version.grid(row=1, column=0, sticky="ew", pady=6)
+        self.mod_button = ctk.CTkButton(actions, text="Установить", state="disabled", fg_color=ACCENT,
+                                        hover_color=ACCENT_HOVER, command=self.install_selected_mod, **style)
+        self.mod_button.grid(row=2, column=0, sticky="ew")
+        self.mod_update_button = ctk.CTkButton(actions, text="Обновить", state="disabled",
+                                               fg_color=CARD2, hover_color=BORDER, text_color=TEXT,
+                                               command=self.update_selected_mod, **style)
+        self.mod_update_button.grid(row=3, column=0, sticky="ew", pady=(6, 0))
+        self.mod_update_button.grid_remove()
+        self.mod_rollback_button = ctk.CTkButton(actions, text="Откатить", state="disabled",
+                                                 fg_color=CARD2, hover_color=BORDER, text_color=TEXT,
+                                                 command=self.rollback_selected_mod, **style)
+        self.mod_rollback_button.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        self.mod_rollback_button.grid_remove()
+        self.mod_text = ctk.CTkTextbox(side, height=60, wrap="word", fg_color=BG,
+                                       corner_radius=10, state="disabled")
+        self.mod_text.pack(fill="both", expand=True, pady=(4, 6))
+
+    def refresh_mods(self):
+        for w in self.mods_list.winfo_children():
+            w.destroy()
+        mods = list_custom_mods()
+        if not mods:
+            ctk.CTkLabel(self.mods_list, text="Своих модов нет",
+                         font=ctk.CTkFont(size=13), text_color=MUTED).pack(pady=18)
+        else:
+            for name, path in mods:
+                row = ctk.CTkFrame(self.mods_list, fg_color="transparent")
+                row.pack(fill="x", padx=8, pady=4)
+                ctk.CTkLabel(row, text=name, font=ctk.CTkFont(size=13, weight="bold"),
+                             text_color=TEXT, anchor="w").pack(side="left", fill="x", expand=True)
+                ctk.CTkButton(row, text="Убрать", width=84, height=30, corner_radius=10,
+                              font=ctk.CTkFont(size=12, weight="bold"),
+                              fg_color=CARD2, hover_color="#3a2530", text_color=DANGER,
+                              command=lambda p=path: self.remove_custom_mod(p)).pack(side="right", padx=(8, 0))
+        if self.mod_selected and self.mod_item:
+            self._mod_refresh_controls()
+
+    def remove_custom_mod(self, path):
+        if self.busy:
+            self.mods_status.configure(text="Дождись окончания запуска игры", text_color=DANGER)
+            return
+        name = Path(path).name
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError as e:
+            self.mods_status.configure(text=f"Ошибка удаления: {e}", text_color=DANGER)
+            return
+        forget_removed_mod(name)
+        self.mods_status.configure(text=f"Убран мод: {name}", text_color=MUTED)
+        self.refresh_mods()
+
+    def pick_local_mod(self):
+        if self.busy:
+            self.mods_status.configure(text="Дождись окончания запуска игры", text_color=DANGER)
+            return
+        paths = filedialog.askopenfilenames(
+            title="Выбери моды (.jar)",
+            filetypes=[("Моды Fabric (.jar)", "*.jar"), ("Все файлы", "*")],
+        )
+        if paths:
+            self.add_local_mods(list(paths))
+
+    def add_local_mods(self, paths):
+        if self.busy:
+            self.mods_status.configure(text="Дождись окончания запуска игры", text_color=DANGER)
+            self.show_page("mods")
+            return
+        messages, all_ok = [], True
+        for p in paths:
+            try:
+                ok, msg = add_local_mod(p)
+            except Exception as e:
+                ok, msg = False, f"{Path(p).name}: {e}"
+            messages.append(msg)
+            all_ok = all_ok and ok
+        self.show_page("mods")
+        self.mod_tabs.set("Свои моды")
+        self.refresh_mods()
+        if messages:
+            self.mods_status.configure(text="; ".join(messages), text_color=TEXT if all_ok else DANGER)
 
     def _mods_changed(self):
         self.settings_data["optional"] = [k for k, w in self.mod_switches.items() if w.get()]
         save_settings(self.settings_data)
 
+    def search_mods(self, offset=0):
+        query, sort = self.mod_entry.get().strip(), self.mod_sort.get()
+        self.mod_search_id += 1
+        search_id = self.mod_search_id
+        self.mod_catalog_status.configure(text="Ищу на Modrinth...", text_color=MUTED)
+
+        def done(result, error):
+            if search_id != self.mod_search_id:
+                return
+            if error:
+                self.mod_catalog_status.configure(text=f"Ошибка поиска: {error}", text_color=DANGER)
+                return
+            if offset:
+                self.mod_more.destroy()
+            else:
+                for w in self.mod_results.winfo_children():
+                    w.destroy()
+                self.mod_results._parent_canvas.yview_moveto(0)
+            items, total = result
+            self.mod_catalog_status.configure(
+                text=f"Найдено: {total}. Миникарты и читерские моды запрещены на сервере.", text_color=MUTED)
+            for item in items:
+                title = item["title"][:34]
+                desc = " ".join(item["desc"].split())[:44]
+                row = ctk.CTkButton(self.mod_results, image=self.placeholder, anchor="w",
+                                    text=f"{title}\n{desc}", height=60, corner_radius=10,
+                                    fg_color="transparent", hover_color=CARD2,
+                                    command=lambda it=item: self.select_mod(it))
+                row.pack(fill="x", pady=1)
+                self._set_icon(item["icon"], row, 48)
+            if items and offset + len(items) < total:
+                self.mod_more = self._button(self.mod_results, "Показать ещё",
+                                             lambda: self.search_mods(offset + CATALOG_LIMIT))
+                self.mod_more.pack(pady=8)
+        self._background(lambda: search_modrinth(query, sort, offset, kind="mod"), done)
+
+    def select_mod(self, item):
+        self.mod_selected = item["id"]
+        self.mod_item = item
+        self.mod_versions = {}
+        self.mod_latest_label = None
+        self.mod_title.configure(text=item["title"])
+        self.mod_icon.configure(image=self.placeholder)
+        self._set_icon(item["icon"], self.mod_icon, 72)
+        reason = forbidden_mod_reason(item["title"], item.get("slug"), item["id"])
+        text = (f"Автор: {item['author']}\nЗагрузок: {format_downloads(item['downloads'])}\n\n{item['desc']}")
+        if reason:
+            text += f"\n\nЗапрещено на сервере ({reason}): этот мод нельзя устанавливать."
+            self.mod_catalog_status.configure(
+                text=f"Запрещено на сервере ({reason}): {item['title']} не будет установлен", text_color=DANGER)
+        self.mod_text.configure(state="normal")
+        self.mod_text.delete("1.0", "end")
+        self.mod_text.insert("end", text)
+        self.mod_text.configure(state="disabled")
+        self.mod_version.configure(values=["Версия"], state="disabled")
+        self.mod_version.set("Запрещено" if reason else "Загрузка...")
+        self._mod_refresh_controls()
+        if reason:
+            return
+
+        def done(versions, error):
+            if self.mod_selected != item["id"]:
+                return
+            if error:
+                self.mod_catalog_status.configure(text=f"Ошибка: {error}", text_color=DANGER)
+            for v in versions or []:
+                label = v.get("number") or v.get("name") or "Версия"
+                if label in self.mod_versions:
+                    label = f"{label} ({len(self.mod_versions)})"
+                self.mod_versions[label] = v
+            self.mod_latest_label = next(iter(self.mod_versions), None)
+            labels = list(self.mod_versions) or ["Нет версий"]
+            self.mod_version.configure(values=labels, state="normal" if self.mod_versions else "disabled")
+            chosen = labels[0]
+            cur, _history = mod_current_info(item["id"])
+            if cur:
+                for label, v in self.mod_versions.items():
+                    if same_mod_version(v, cur):
+                        chosen = label
+                        break
+            self.mod_version.set(chosen)
+            self._mod_refresh_controls()
+        self._background(lambda: fetch_modrinth_versions(item["id"], kind="mod"), done)
+
+    def _mod_select_current_version(self):
+        if not self.mod_selected or not self.mod_versions:
+            return
+        cur, _history = mod_current_info(self.mod_selected)
+        if not cur:
+            return
+        for label, v in self.mod_versions.items():
+            if same_mod_version(v, cur):
+                self.mod_version.set(label)
+                return
+
+    def _mod_refresh_controls(self):
+        if not self.mod_selected or not self.mod_item:
+            return
+        project_id = self.mod_selected
+        reason = forbidden_mod_reason(self.mod_item.get("title"), self.mod_item.get("slug"), project_id)
+        cur, history = mod_current_info(project_id)
+        if cur:
+            installed_label = cur.get("number") or cur.get("name") or "?"
+            self.mod_installed.configure(text=f"Установлено: {installed_label}", text_color=TEXT)
+        else:
+            self.mod_installed.configure(text="Не установлен", text_color=MUTED)
+        if reason:
+            self.mod_button.configure(state="disabled", text="Запрещено")
+            self.mod_update_button.grid_remove()
+            self.mod_rollback_button.grid_remove()
+            return
+        selected = self.mod_versions.get(self.mod_version.get())
+        latest = self.mod_versions.get(self.mod_latest_label) if self.mod_latest_label else None
+        busy = self.mod_busy or self.busy
+        if not self.mod_versions or not selected:
+            self.mod_button.configure(state="disabled", text="Установить")
+        elif cur and same_mod_version(cur, selected):
+            self.mod_button.configure(state="disabled", text="Уже установлен")
+        elif cur:
+            self.mod_button.configure(state="disabled" if busy else "normal", text="Установить выбранную")
+        else:
+            self.mod_button.configure(state="disabled" if busy else "normal", text="Установить")
+        if cur and latest and not same_mod_version(cur, latest):
+            label = str(latest.get("number") or latest.get("name") or "")
+            self.mod_update_button.configure(
+                text=f"Обновить до {label[:14]}" if label else "Обновить",
+                state="disabled" if busy else "normal")
+            self.mod_update_button.grid()
+        else:
+            self.mod_update_button.grid_remove()
+        if cur and history:
+            prev = history[-1]
+            label = str(prev.get("number") or prev.get("name") or "")
+            self.mod_rollback_button.configure(
+                text=f"Откатить до {label[:14]}" if label else "Откатить версию",
+                state="disabled" if busy else "normal")
+            self.mod_rollback_button.grid()
+        else:
+            self.mod_rollback_button.grid_remove()
+
+    def install_selected_mod(self):
+        if self.mod_busy or self.busy or not self.mod_selected:
+            return
+        label = self.mod_version.get()
+        self._install_mod_version(self.mod_selected, self.mod_versions.get(label),
+                                  "Скачиваю мод с Modrinth...", label)
+
+    def update_selected_mod(self):
+        if self.mod_busy or self.busy or not self.mod_selected or not self.mod_latest_label:
+            return
+        label = self.mod_latest_label
+        self._install_mod_version(self.mod_selected, self.mod_versions.get(label),
+                                  "Обновляю мод с Modrinth...", label)
+
+    def _install_mod_version(self, project_id, version, status_text, label=None):
+        if self.mod_busy or self.busy:
+            return
+        self.mod_busy = True
+        self.mod_button.configure(state="disabled", text="Устанавливаю...")
+        self.mod_update_button.configure(state="disabled")
+        self.mod_rollback_button.configure(state="disabled")
+        self.mod_catalog_status.configure(text=status_text, text_color=MUTED)
+
+        def work():
+            ok, message = install_modrinth_mod(project_id, version=version)
+            if not ok:
+                raise RuntimeError(message)
+            return message
+
+        def done(message, error):
+            self.mod_busy = False
+            if self.mod_selected == project_id:
+                if label and label in self.mod_versions:
+                    self.mod_version.set(label)
+                self._mod_select_current_version()
+                self._mod_refresh_controls()
+            if error:
+                self.mod_catalog_status.configure(text=f"Ошибка: {error}", text_color=DANGER)
+            else:
+                self.mod_catalog_status.configure(text=message or "Готово", text_color=MUTED)
+            self.refresh_mods()
+        self._background(work, done)
+
+    def rollback_selected_mod(self):
+        if self.mod_busy or self.busy or not self.mod_selected:
+            return
+        project_id = self.mod_selected
+        self.mod_busy = True
+        self.mod_button.configure(state="disabled")
+        self.mod_update_button.configure(state="disabled")
+        self.mod_rollback_button.configure(state="disabled", text="Откатываю...")
+        self.mod_catalog_status.configure(text="Откатываю мод...", text_color=MUTED)
+
+        def work():
+            ok, message = rollback_modrinth_mod(project_id)
+            if not ok:
+                raise RuntimeError(message)
+            return message
+
+        def done(message, error):
+            self.mod_busy = False
+            if self.mod_selected == project_id:
+                self._mod_select_current_version()
+                self._mod_refresh_controls()
+            if error:
+                self.mod_catalog_status.configure(text=f"Ошибка: {error}", text_color=DANGER)
+            else:
+                self.mod_catalog_status.configure(text=message or "Готово", text_color=MUTED)
+            self.refresh_mods()
+        self._background(work, done)
+
     def _build_shaders_page(self, page):
         self._title(page, "Шейдеры")
-        tabs = ctk.CTkTabview(page, fg_color=CARD, corner_radius=3, segmented_button_fg_color=CARD2,
+        tabs = ctk.CTkTabview(page, fg_color=CARD, corner_radius=10, segmented_button_fg_color=CARD2,
                               segmented_button_selected_color=ACCENT,
                               segmented_button_selected_hover_color=ACCENT_HOVER,
                               segmented_button_unselected_color=CARD2,
                               segmented_button_unselected_hover_color=BORDER)
         tabs.pack(fill="both", expand=True)
         catalog, installed = tabs.add("Каталог"), tabs.add("Установленные")
-        style = dict(height=36, corner_radius=3)
+        style = dict(height=36, corner_radius=10)
         menu = dict(style, fg_color=CARD2, button_color=CARD2, button_hover_color=BORDER)
 
         top = ctk.CTkFrame(catalog, fg_color="transparent")
@@ -3838,7 +5191,7 @@ class LauncherApp(_AppBase):
         body.pack(fill="both", expand=True, padx=4, pady=(0, 6))
         body.grid_rowconfigure(0, weight=1)
         body.grid_columnconfigure(0, weight=1)
-        self.shader_results = ctk.CTkScrollableFrame(body, fg_color=BG, corner_radius=3, height=200)
+        self.shader_results = ctk.CTkScrollableFrame(body, fg_color=BG, corner_radius=10, height=200)
         self.shader_results.grid(row=0, column=0, sticky="nsew")
         side = ctk.CTkFrame(body, width=250, fg_color="transparent")
         side.grid(row=0, column=1, sticky="ns", padx=(8, 4))
@@ -3855,7 +5208,7 @@ class LauncherApp(_AppBase):
                                                 dynamic_resizing=False, **menu)
         self.shader_version.pack(side="bottom", fill="x", pady=6)
         self.shader_text = ctk.CTkTextbox(side, height=60, wrap="word", fg_color=BG,
-                                          corner_radius=3, state="disabled")
+                                          corner_radius=10, state="disabled")
         self.shader_text.pack(fill="both", expand=True, pady=(4, 0))
 
         self.shader_list = ctk.CTkScrollableFrame(installed, fg_color="transparent")
@@ -3888,7 +5241,7 @@ class LauncherApp(_AppBase):
                 title = item["title"][:34]
                 desc = " ".join(item["desc"].split())[:44]
                 row = ctk.CTkButton(self.shader_results, image=self.placeholder, anchor="w",
-                                    text=f"{title}\n{desc}", height=60, corner_radius=3,
+                                    text=f"{title}\n{desc}", height=60, corner_radius=10,
                                     fg_color="transparent", hover_color=CARD2,
                                     command=lambda it=item: self.select_shader(it))
                 row.pack(fill="x", pady=1)
@@ -3967,7 +5320,7 @@ class LauncherApp(_AppBase):
         for label, url in LINKS.items():
             if url:
                 self._button(links, label, lambda u=url: webbrowser.open(u)).pack(side="left", padx=(0, 8))
-        self.news_box = ctk.CTkTextbox(page, wrap="word", corner_radius=3, fg_color=CARD)
+        self.news_box = ctk.CTkTextbox(page, wrap="word", corner_radius=10, fg_color=CARD)
         self.news_box.pack(fill="both", expand=True)
 
     def load_news(self):
@@ -4016,7 +5369,7 @@ class LauncherApp(_AppBase):
             return
         new = Path(chosen)
         # в непустой папке заводим отдельную, чтобы не смешивать файлы игры с чужими
-        if new != GAME and any(new.iterdir()) and not (new / "manifest.json").exists():
+        if new != GAME and any(new.iterdir()) and not (new / "settings.json").exists():
             new = new / "NeonIndustries"
         if new == GAME:
             return
@@ -4056,18 +5409,21 @@ class LauncherApp(_AppBase):
         self.busy = True
         self.show_page("play")
         self.play_button.configure(state="disabled", text="Чиню...")
+        optional = list(self.settings_data["optional"])
 
         def work():
-            requests.get(f"https://api.github.com/repos/{REPO}/releases/latest", timeout=30).raise_for_status()
-            if MANIFEST.exists():   # список файлов сохраняем, чтобы не затереть настройки игрока
-                state = json.loads(MANIFEST.read_text("utf-8"))
-                state["version"] = ""
-                MANIFEST.write_text(json.dumps(state), "utf-8")
-            if (GAME / "mods").exists():
-                shutil.rmtree(GAME / "mods_backup", ignore_errors=True)
-                (GAME / "mods").rename(GAME / "mods_backup")
             OPTIONAL_FILE.unlink(missing_ok=True)
-            retry_network(lambda: sync_pack(self._log), self._log)
+            MODS_STATE_FILE.unlink(missing_ok=True)
+            if MODS_DIR.exists():
+                shutil.rmtree(GAME / "mods_backup", ignore_errors=True)
+                MODS_DIR.rename(GAME / "mods_backup")
+            versions = GAME / "versions"
+            if versions.is_dir():
+                for folder in versions.iterdir():
+                    if folder.is_dir() and MC_VERSION in folder.name:
+                        shutil.rmtree(folder, ignore_errors=True)
+            retry_network(lambda: install_game(self._log), self._log)
+            apply_optional(optional, self._log)
 
         def done(_result, error):
             self._log(f"Ошибка: {error}" if error else "Готов")
@@ -4088,16 +5444,24 @@ class LauncherApp(_AppBase):
 
     def show_page(self, name):
         self.current_page = name
+        self._hide_peek()  # скрываем сразу, не дожидаясь следующего кадра анимации
+        if name == "play":
+            self._player_dirty = True
         if name == "packs":
             self.refresh_packs()
+        elif name == "mods":
+            self.refresh_mods()
         elif name == "shaders":
             self.refresh_shaders()
         self.pages[name].tkraise()
         for key, btn in self.nav_buttons.items():
             if key == name:
-                btn.configure(fg_color=CARD2, text_color=TEXT)
+                btn.configure(fg_color=CARD2, text_color=TEXT, image=self.nav_icons[key][1])
             else:
-                btn.configure(fg_color="transparent", text_color=MUTED)
+                btn.configure(fg_color="transparent", text_color=MUTED, image=self.nav_icons[key][0])
+        if name == "play":
+            ram = int(round(self.ram_slider.get()))
+            self.ram_chip.configure(text=f"Память: {ram} ГБ, изменить")
 
     def save_clicked(self):
         name = self.nick_entry.get().strip()
@@ -4118,6 +5482,8 @@ class LauncherApp(_AppBase):
             self.status_label.configure(text="Ник: 3-16 символов, латиница, цифры и _",
                                         text_color=DANGER)
             self.show_page("play")
+            self._on_nick()
+            self.nick_entry.configure(border_color=DANGER)
             self.nick_entry.focus_set()
             return
         self.busy = True
@@ -4144,6 +5510,8 @@ class LauncherApp(_AppBase):
             self.log_button.grid(row=4, column=0, columnspan=2, sticky="w", padx=20, pady=(0, 12))
         else:
             self.log_button.grid_remove()
+        if text == "Игра запущена":
+            self.play_button.configure(text="В игре")
         m = re.search(r"(\d+)%", text)
         if m:
             self.progress.stop()
@@ -4160,21 +5528,15 @@ class LauncherApp(_AppBase):
     def _play(self, name, settings_data):
         try:
             GAME.mkdir(parents=True, exist_ok=True)
-            try:
-                retry_network(lambda: sync_pack(self._log), self._log)
-            except NETWORK_ERRORS as e:
-                if not MANIFEST.exists():
-                    raise
-                self._log(f"Обновить не удалось, запускаю старую версию: {e}")
+            cleanup_mods(self._log)
             try:
                 apply_optional(settings_data["optional"], self._log)
             except NETWORK_ERRORS as e:
-                self._log(f"Дополнительные моды не обновлены: {e}")
+                self._log(f"Моды не обновлены: {e}")
             options = offline_login(name)
             version = retry_network(lambda: install_game(self._log), self._log, attempts=4)
             options["gameDirectory"] = str(GAME)
             options["jvmArguments"] = [f"-Xmx{settings_data['ram']}G"]
-            apply_early_window_workaround()
             apply_game_options(settings_data)
             command = mll.command.get_minecraft_command(version, str(GAME), options)
             self._log("Игра запущена")
@@ -4198,6 +5560,7 @@ class LauncherApp(_AppBase):
 
     def _finish(self):
         self.busy = False
+        self.refresh_mods()
         self.play_button.configure(state="normal", text="Играть")
         self.progress.stop()
         self.progress.configure(mode="determinate")
