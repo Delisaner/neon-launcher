@@ -2653,7 +2653,7 @@ LOGO = Image.open(io.BytesIO(base64.b64decode(
     "BKr6hrPqjD+aBo7qreA8H6Wyz2DJW02Qq19pEK6IiP8HbK6P/1qIyngAAAAASUVORK5CYII="
 )))
 
-LAUNCHER_VERSION = 3   # увеличивайте при каждом выпуске нового launcher.py
+LAUNCHER_VERSION = 4   # увеличивайте при каждом выпуске нового launcher.py
 # впишите свои ссылки; кнопки с пустой ссылкой не показываются
 LINKS = {"Discord": "", "Правила": "", "Карта сервера": ""}
 # необязательные клиентские моды: slug на Modrinth -> название
@@ -2941,6 +2941,22 @@ def apply_game_options(settings):
     set_option(lines, "guiScale", settings["gui_scale"])
     set_option(lines, "fullscreen", "true" if settings["fullscreen"] else "false")
     options_file.write_text("\n".join(lines) + "\n", "utf-8")
+
+
+def apply_early_window_workaround():
+    """Disable NeoForge early window on macOS to avoid fullscreen startup hangs."""
+    if sys.platform != "darwin":
+        return
+    fml_config = GAME / "config" / "fml.toml"
+    text = fml_config.read_text("utf-8") if fml_config.exists() else ""
+    if re.search(r"(?m)^\s*earlyWindowControl\s*=\s*true\s*$", text):
+        text = re.sub(r"(?m)^(\s*earlyWindowControl\s*=\s*)true\s*$", r"\1false", text)
+    elif not re.search(r"(?m)^\s*earlyWindowControl\s*=", text):
+        text = (text.rstrip("\n") + "\n" if text else "") + "earlyWindowControl = false\n"
+    else:
+        return
+    fml_config.parent.mkdir(parents=True, exist_ok=True)
+    fml_config.write_text(text, "utf-8")
 
 
 def clean_pack_filename(raw):
@@ -4158,16 +4174,20 @@ class LauncherApp(_AppBase):
             version = retry_network(lambda: install_game(self._log), self._log, attempts=4)
             options["gameDirectory"] = str(GAME)
             options["jvmArguments"] = [f"-Xmx{settings_data['ram']}G"]
+            apply_early_window_workaround()
             apply_game_options(settings_data)
             command = mll.command.get_minecraft_command(version, str(GAME), options)
             self._log("Игра запущена")
-            self.after(0, self.iconify)
+            minimize_on_launch = sys.platform != "darwin"
+            if minimize_on_launch:
+                self.after(0, self.iconify)
             with GAME_LOG.open("w", encoding="utf-8") as out:
                 try:
                     code = subprocess.run(command, cwd=GAME, stdout=out, stderr=subprocess.STDOUT).returncode
                 except FileNotFoundError:
                     raise RuntimeError("Java не найдена, нажмите «Починить сборку» или перезапустите лаунчер")
-            self.after(0, self.deiconify)
+            if minimize_on_launch:
+                self.after(0, self.deiconify)
             self._log(f"Ошибка: {explain_crash(code)}" if code else "Готов")
         except NETWORK_ERRORS as e:
             self._log(f"Ошибка: соединение прервалось ({e}). Проверь интернет, VPN или антивирус и попробуй ещё раз")
